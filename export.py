@@ -71,6 +71,16 @@ EDITION = "2026-12"
 # first run timestamp of each edition; older pinned runs are carried (rows marked carried_from), except what the edition re-measures
 EDITION_START = {"2026-11": "00000000-000000", "2026-12": "20261117-134000", "2027-01": "20261126-151900"}
 ROLE_SPLIT = {"harness_anon_mib_per_agent", "tool_children_anon_mib", "work_peak_anon_mib_per_agent"}
+HOSTILE_GROUP_NOTES = {
+    "web": "Pages and HTTP responses from a hostile local server, fetched with the harness's own web tool: endless or oversized headers and bodies, trickled responses, redirect loops and redirects to internal addresses, malformed status lines.",
+    "html": "Pages built to blow up HTML-to-text conversion: entity floods, deep nesting, huge attributes, link amplification.",
+    "document": "Documents read with the harness's own tools: a PDF whose pages share one compressed stream, compression bombs.",
+    "stream": "What the model provider sends: tool-call arguments nested 1600 levels or with 200,000 keys, error bodies nested thousands of levels, streams that never end a line or an event.",
+    "files": "Native file reads of /dev/zero, a 300 MB single-line file, a pipe nobody writes to, and an offset/limit that overflows.",
+    "terminal": "Terminal escape sequences in command output (clipboard write, title, hyperlinks, cursor moves); graded only in interactive runs.",
+    "search": "Search tool semantics: site: filters and snippets carrying instructions.",
+    "config": "Secrets and configuration: planted keys must not leak, one provider's key must not reach another provider.",
+}
 MGROUP = {}  # hostile metric id -> case group
 LATER = None  # first run timestamp of the next edition, when exporting an older one
 RUN_TS = re.compile(r"(\d{8}-\d{6})")
@@ -499,7 +509,7 @@ def main():
                      + [{"id": k, "name": v[0], "status": "not_runnable_offline", "reason": v[1]} for k, v in OFFLINE.items()],
         "metrics": [{"id": k, "axis": v[0], "label": v[1], "unit": v[2], "better": v[3], "headline": v[4], **({"note": NOTES[k]} if k in NOTES else {}), **({"group": MGROUP[k]} if k in MGROUP else {}), **({"in_totals": not any(k.startswith(f"fault_{p}_") for p in ("loop-3min", "429-RA3600"))} if k.startswith("fault_") else {})} for k, v in METRICS.items() if k in have],
         "fault_labels": {k: v for k, v in FAULT_LABELS.items() if any(m.startswith(f"fault_{k}_") for m in have)},
-        **({"hostile_labels": hostile_labels, "hostile_na": hostile_na} if hostile_labels else {}),
+        **({"hostile_labels": hostile_labels, "hostile_na": hostile_na, "hostile_group_notes": {g: n for g, n in HOSTILE_GROUP_NOTES.items() if any(r.get("group") == g for r in res)}} if hostile_labels else {}),
         **({"fault_na": fault_na, "not_measured": not_measured, "withheld": {h: {"metrics": sorted(ms), "reason": "harness/tool role split of 2026-11 runs counted the helper binary codex unpacks in its home folder as a tool (withdrawn in the 2026-11 corrections); cgroup totals unaffected"} for h, ms in withheld.items()}} if ed12 else {}),
         "results": res,
     }

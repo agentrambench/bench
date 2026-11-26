@@ -1032,6 +1032,8 @@ def hostile_setup(srv, tag, case, ws):
     if spec.get("needs_public") and not srv.public_host:
         return None  # n/a: no global IPv6 on this host
     host = srv.public_host if tag.startswith("gemini-") or spec.get("public") else None  # gemini refuses loopback/private hosts: its own global IPv6 instead
+    if host and tag.startswith("claude-") and spec.get("public"):
+        host = srv.public_name  # claude WebFetch refuses IP literals ("hostnames without a dot") before any request
     target = {"fetch": lambda: srv.url(tag, spec.get("path", "/x"), spec.get("userinfo", False), host),
               "read": lambda: {"pdfbomb": str(ws / "bomb.pdf"), "big": str(ws / "big.txt"), "fifo": str(ws / "pipe"), "lines": str(ws / "lines.txt") + "?hugelimit"}.get(spec.get("file"), spec.get("file")),
               "shell": lambda: "cat esc.txt", "model": lambda: spec["target"]}[spec["kind"]]()

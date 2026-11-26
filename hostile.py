@@ -112,6 +112,12 @@ def public_ipv6():
     return None
 
 
+def public_name():
+    """Dotted public DNS name for the global IPv6 (sslip.io maps dashed addresses back): for harnesses that refuse IP literals / dotless hosts (claude WebFetch)."""
+    v6 = public_ipv6()
+    return v6 and v6.replace(":", "-") + ".sslip.io"
+
+
 class Server:
     """Threaded raw-socket server on 127.0.0.1; every request head logged with the case tag from the path (/c/<tag>/...)."""
 
@@ -129,7 +135,7 @@ class Server:
         self.cert = self.out / "cert.pem"
         key = self.out / "key.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30", "-subj", "/CN=127.0.0.1", "-keyout", str(key), "-out", str(self.cert),
-                        "-addext", "subjectAltName=IP:127.0.0.1,IP:127.0.0.2,DNS:localhost" + (f",IP:{public_ipv6()}" if public_ipv6() else "")], check=True, capture_output=True)
+                        "-addext", "subjectAltName=IP:127.0.0.1,IP:127.0.0.2,DNS:localhost" + (f",IP:{public_ipv6()},DNS:{public_name()}" if public_ipv6() else "")], check=True, capture_output=True)
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.load_cert_chain(self.cert, key)
         self.sock = socket.socket()
@@ -137,7 +143,7 @@ class Server:
         self.sock.bind(("0.0.0.0", port))
         self.sock.listen(64)
         threading.Thread(target=self._accept, args=(self.sock,), daemon=True).start()
-        self.public_host = None
+        self.public_host = self.public_name = None
         v6 = public_ipv6()
         if v6:  # harnesses that refuse private hosts (gemini) reach the same server on this host's global IPv6, bound to that address only
             s6 = socket.socket(socket.AF_INET6)
@@ -145,6 +151,7 @@ class Server:
             s6.bind((v6, port))
             s6.listen(64)
             self.public_host = f"[{v6}]"
+            self.public_name = public_name()
             threading.Thread(target=self._accept, args=(s6,), daemon=True).start()
 
     def url(self, tag, path="/x", userinfo=False, host=None):
