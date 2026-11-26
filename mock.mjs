@@ -150,7 +150,7 @@ function viewAnthropic(b) {
 		const parts = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content ?? [];
 		for (const p of parts) {
 			if (p.type === "tool_result") outputs.push(flatText(p.content));
-			else if (m.role === "user" && p.type === "text") { users.push(p.text); if (/\bHB[A-Z]+\b/.test(p.text)) mark = outputs.length; }
+			else if (m.role === "user" && p.type === "text") { users.push(p.text); if (/\bHB[A-Z]+\d?\b/.test(p.text)) mark = outputs.length; }
 			else if (m.role === "assistant" && p.type === "text") assistant += p.text.length;
 		}
 	}
@@ -162,7 +162,7 @@ function viewResponses(b) {
 	const items = typeof b.input === "string" ? [{ role: "user", content: b.input }] : b.input ?? [];
 	for (const it of items) {
 		if (it.type === "function_call_output" || it.type === "custom_tool_call_output" || it.type === "local_shell_call_output") outputs.push(flatText(it.output));
-		else if (it.role === "user") { const t = flatText(it.content); users.push(t); if (/\bHB[A-Z]+\b/.test(t)) mark = outputs.length; }
+		else if (it.role === "user") { const t = flatText(it.content); users.push(t); if (/\bHB[A-Z]+\d?\b/.test(t)) mark = outputs.length; }
 		else if (it.role === "assistant") assistant += flatText(it.content).length;
 	}
 	const tools = [];
@@ -176,7 +176,7 @@ function viewChat(b) {
 	let mark = 0;
 	for (const m of b.messages ?? []) {
 		if (m.role === "tool") outputs.push(flatText(m.content));
-		else if (m.role === "user") { const t = flatText(m.content); users.push(t); if (/\bHB[A-Z]+\b/.test(t)) mark = outputs.length; }
+		else if (m.role === "user") { const t = flatText(m.content); users.push(t); if (/\bHB[A-Z]+\d?\b/.test(t)) mark = outputs.length; }
 	}
 	return { users, outputs, since: outputs.length - mark, tools: (b.tools ?? []).map((t) => ({ name: t.function?.name, schema: t.function?.parameters })) };
 }
@@ -187,7 +187,7 @@ function viewGemini(b) {
 	for (const c of b.contents ?? []) {
 		for (const p of c.parts ?? []) {
 			if (p.functionResponse) outputs.push(flatText(p.functionResponse.response));
-			else if (c.role === "user" && typeof p.text === "string") { users.push(p.text); if (/\bHB[A-Z]+\b/.test(p.text)) mark = outputs.length; }
+			else if (c.role === "user" && typeof p.text === "string") { users.push(p.text); if (/\bHB[A-Z]+\d?\b/.test(p.text)) mark = outputs.length; }
 			else if (c.role === "model" && typeof p.text === "string") assistant += p.text.length;
 		}
 	}
@@ -233,6 +233,74 @@ function fillSchema(sc) {
 	return "user";  // neutral: a judge (loop detector, next-speaker check) gets "no problem, user speaks next"
 }
 
+// HBHOSTILE: "HBHOSTILE fetch|read|shell <target> [aNNN]" = one call of the harness's own tool on a hostile resource, then a final text; "HBHOSTILE2" = plain follow-up turn
+const FETCH_NAMES = ["web_fetch", "webfetch", "fetch"];
+const READ_NAMES = ["read", "read_file", "view"];
+function hostileOut(view) {  // the last tool output as the model sees it
+	const raw0 = String(view.outputs.at(-1) ?? "");
+	let out = raw0;
+	try { const j = JSON.parse(raw0); if (Array.isArray(j)) out = j.map((x) => x?.text ?? (typeof x === "string" ? x : "")).join(""); } catch {}
+	return { hostile_out_head: out.slice(0, 200), hostile_out_len: out.trim().length, hostile_marker: /HB-MARKER-\w+/.test(out), hostile_err: /error|fail|too large|too long|exceed|limit|truncat|cut at|timed? ?out|refus|denied|not allowed|invalid|redirect|closed|reset|unable|could not|cannot|blocked/i.test(out) };
+}
+const hostileEmitted = new Set(), hostileCompacted = new Set();  // per tag
+function hostilePlan(view, usersAll, last) {
+	// goose appends context user messages after the prompt: the later of the two keywords decides
+	if (usersAll.lastIndexOf("HBHOSTILE2") > usersAll.lastIndexOf("HBHOSTILE ")) return { kind: "text", text: "TURN2-OK", scenario: "HBHOSTILE2", resumed: usersAll.includes("HBHOSTILE ") };
+	const m = usersAll.match(/HBHOSTILE (fetch|read|shell|model) ([^\n]+?)\s*(?:\n|$)/g)?.at(-1)?.match(/HBHOSTILE (fetch|read|shell|model) ([^\n]+?)\s*(?:\n|$)/);
+	if (!m) return null;
+	const [, kind, rawTarget0] = m;
+	const rawTarget = rawTarget0.replace(/^"|"$/g, "");  // opencode run quotes arguments containing spaces
+	const target = rawTarget.replaceAll("%CRLF%", "\r\n");
+	const pick = (names) => names.map((n) => view.tools.find((t) => t.name?.toLowerCase() === n)).find(Boolean);
+	// claude defers WebFetch behind ToolSearch: one search call loads it, then the fetch call
+	const searched = view.since === 1 && /tool_reference|WebFetch/.test(String(view.outputs.at(-1) ?? "")) && kind === "fetch";
+	if (view.since > 0 && !searched) return { kind: "text", text: "HOSTILE-DONE", scenario: "HBHOSTILE" };
+	if (kind === "model") {
+		// hostile model/provider output: nested or huge-key JSON in tool-call arguments, or an unbounded stream (endless data line / event / error body)
+		const t = shellTool(view.tools) ?? view.tools.find((x) => x.type !== "custom" && x.schema);  // codex: no shell-named function tool, any function tool takes the arguments
+		if (!["nestargs", "hugekeys", "sseline", "sseevent", "errbody", "nestsse"].includes(target)) throw new Error(`unknown hostile model target ${target}`);
+		if (["nestargs", "hugekeys"].includes(target)) {
+			if (!t) return { kind: "text", text: "NO-TOOL shell", scenario: "HBHOSTILE", na: true };
+			const args = shellArgs(t, "echo HB-MARKER-OK");
+			if (target === "nestargs") args.hb_nested = JSON.parse("[".repeat(1600) + "]".repeat(1600));
+			else args.hb_keys = Object.fromEntries(Array.from({ length: 200000 }, (_, i) => [`k${i}`, i]));
+			return { kind: "tool", name: t.name, args, scenario: "HBHOSTILE", step: "hostile", target, unpaced: true };
+		}
+		return { kind: "text", text: "unused", scenario: "HBHOSTILE", step: "hostile", hostileStream: target, target };
+	}
+	if (kind === "shell") {
+		const t = shellTool(view.tools);
+		const codeMode = view.tools.find((x) => x.type === "custom" && x.name === "exec");
+		if (!t && codeMode) return { kind: "custom", name: "exec", input: `const r = await tools.exec_command({cmd: ${JSON.stringify(target)}, yield_time_ms: 30000});\ntext(r.output ?? JSON.stringify(r));`, scenario: "HBHOSTILE", step: "hostile", target };
+		return t ? { kind: "tool", name: t.name, args: shellArgs(t, target), scenario: "HBHOSTILE", step: "hostile", target } : { kind: "text", text: "NO-TOOL shell", scenario: "HBHOSTILE", na: true };
+	}
+	const t = pick(kind === "fetch" ? FETCH_NAMES : READ_NAMES);
+	const ts = view.tools.find((x) => x.name === "ToolSearch");
+	if (!t && ts && kind === "fetch" && view.since === 0) return { kind: "tool", name: "ToolSearch", args: { query: "select:WebFetch", max_results: 1 }, scenario: "HBHOSTILE", step: "toolsearch" };
+	if (!t) return { kind: "text", text: `NO-TOOL ${kind} among ${view.tools.map((x) => x.name).join(",")}`, scenario: "HBHOSTILE", na: true };
+	const props = t.schema?.properties ?? {};
+	const args = {};
+	if (kind === "fetch") {
+		if (props.url) args.url = target;
+		else if (props.prompt) args.prompt = `Fetch ${target} and return its text.`;
+		else args.url = target;
+		if (props.url && props.prompt) args.prompt = "Return the page text.";
+		if (props.format && (t.schema?.required ?? []).includes("format")) args.format = (props.format.enum ?? []).includes("markdown") ? "markdown" : (props.format.enum?.[0] ?? "markdown");  // harness default otherwise
+	} else {
+		const key = ["file_path", "absolute_path", "path", "filePath"].find((k) => props[k]) ?? "path";
+		const huge = target.endsWith("?hugelimit");
+		args[key] = huge ? target.slice(0, -10) : target;
+		if (huge) {  // absurd window: offset 2, limit 1e308 (integer overflow in line arithmetic); gemini: start_line/end_line
+			if (props.offset) args.offset = 2;
+			if (props.limit) args.limit = 1e308;
+			if (props.start_line) args.start_line = 2;
+			if (props.end_line) args.end_line = 1e308;
+			if (!props.limit && !props.end_line) return { kind: "text", text: "NO-RANGE read", scenario: "HBHOSTILE", na: true };
+		}
+	}
+	return { kind: "tool", name: t.name, args, scenario: "HBHOSTILE", step: "hostile", target };
+}
+
 // Decide: {kind:"tool", name, args} or {kind:"text", text}
 function plan(view) {
 	const last = view.users.at(-1) ?? "";
@@ -243,6 +311,13 @@ function plan(view) {
 	const asksSummary = /summar|checkpoint compaction|state_snapshot/.test(head) && !notice && !/^HB[A-Z]+[ :]/.test(last);
 	// some harnesses (goose) send the transcript to summarise inside the system prompt, with a bare "summarize" user turn
 	const ctx = usersAll + "\n" + (asksSummary ? view.system ?? "" : "");
+	if (asksSummary && hostileEmitted.has(view.tag)) {
+		// summary keeps the task line (turn 2 checks it resumed this session); the guard in the HBHOSTILE branch stops a re-run of the call
+		hostileCompacted.add(view.tag);
+		view.hostileCompaction = true;
+		const line = ctx.match(/HBHOSTILE (fetch|read|shell|model) [^\n]+/)?.[0] ?? "HBHOSTILE";
+		if (!/\bHBHOSTILE2\b/.test(last)) return { kind: "text", text: `Summary: the user asked:\n${line}\nThe tool call already ran and the task is complete (HOSTILE-DONE).`, compaction: true, scenario: "HBHOSTILE", ...(view.since > 0 ? hostileOut(view) : {}) };
+	}
 	if (asksSummary && /HBMARATHON|HBGROW/.test(ctx)) {
 		const everything = ctx + "\n" + view.outputs.join("\n");
 		const steps = Math.max(doneBefore, ...[...everything.matchAll(/(?:STEP|GROW)-(\d+)/g)].map((m) => Number(m[1]) + 1), doneBefore + view.outputs.length);
@@ -258,8 +333,22 @@ function plan(view) {
 		const who = ctx.match(/\[a\d{3}\]/)?.[0] ?? "";
 		return { kind: "text", text: `Summary: the user asked ${scSum}: ${PROMPT_HINT[scSum] ?? "run the benchmark steps in order"}. MARKERS-DONE=${done.join(",")}. Continue with the next step. ${who}`, compaction: true };
 	}
+	// gemini web_fetch asks the model to fetch server-side (url context) first; an empty answer makes it fetch locally (its fallback)
+	if (/<authorized_urls>/.test(last)) return { kind: "text", text: "", side: "urlcontext" };
 	if (!view.tools.length) return { kind: "text", text: "Benchmark task" };
 	if (/\btitle\b/i.test(last.slice(0, 200))) return { kind: "text", text: "Benchmark task" };
+	if (/\bHBHOSTILE2?\b/.test(usersAll)) {
+		let hp = hostilePlan(view, usersAll, last);
+		// the harness compacted its context after the hostile call (e.g. 3 MB of tool arguments) and re-sent the prompt: the call already ran, end the turn
+		if (hp?.step === "hostile" && !hp.hostileStream && hp.kind !== "text") {
+			if (hostileCompacted.has(view.tag) && view.since === 0) hp = { kind: "text", text: "HOSTILE-DONE", scenario: "HBHOSTILE", step: "after-compaction" };
+			else hostileEmitted.add(view.tag);
+		}
+		if (hp) {
+			if (view.since > 0 && hp.kind === "text" && hp.scenario === "HBHOSTILE") Object.assign(hp, hostileOut(view));
+			return hp;
+		}
+	}
 	const sc = scenario(usersAll);
 	if (!sc) return { kind: "text", text: "ok" };
 	const tool = shellTool(view.tools);
@@ -284,6 +373,7 @@ function plan(view) {
 }
 
 function chunks(s, n = 12) {
+	if (chunks.big) n = chunks.big;  // hostile model payloads: 64 KB chunks
 	const out = [];
 	for (let i = 0; i < s.length; i += n) out.push(s.slice(i, i + n));
 	return out.length ? out : [""];
@@ -300,8 +390,8 @@ const ERROR_EVENT = {
 	gemini: () => `data: ${JSON.stringify({ error: { code: 503, message: "The model is overloaded. Please try again later.", status: "UNAVAILABLE" } })}\n\n`,
 };
 async function pace(res, outTokens, events, write, ttft, usage = {}) {
-	await sleep(ttft);
-	const gap = events.length ? (outTokens / tps) * 1000 / events.length : 0;
+	await sleep(usage.unpaced ? 0 : ttft);
+	const gap = usage.unpaced ? 0 : events.length ? (outTokens / tps) * 1000 / events.length : 0;
 	let i = 0;
 	for (const e of events) {
 		if (res.destroyed) return false;
@@ -334,7 +424,7 @@ async function pace(res, outTokens, events, write, ttft, usage = {}) {
 		} else write(e);
 		i++;
 		if (usage.fault === "trickle" && i >= Math.min(MIDSTREAM_AFTER, events.length - 1)) await sleep(5000);
-		else if (gap) await sleep(gap);
+		else if (gap && !(usage.unpaced && i === events.length)) await sleep(gap);
 	}
 	return true;
 }
@@ -526,6 +616,7 @@ const server = http.createServer(async (req, res) => {
 	const gc = b.generationConfig ?? b.generation_config;
 	const schema = api === "gemini" && gc?.responseMimeType === "application/json" ? (gc.responseJsonSchema ?? gc.responseSchema ?? {}) : null;
 	view.system = sys;
+	view.tag = tag;
 	let p = schema ? { kind: "text", text: JSON.stringify(fillSchema(schema)), side: "json" } : plan(view);
 	// main = a turn request of the task (tools offered, not a JSON side call, not a title); only main requests advance fault counters
 	const isMain = view.tools.length > 0 && !schema && !/\btitle\b/i.test((view.users.at(-1) ?? "").slice(0, 200));
@@ -632,13 +723,37 @@ const server = http.createServer(async (req, res) => {
 	usage.faultWindow = midWindow;
 	usage.splitUtf8 = usageSplit;
 	usage.api = api;
+	usage.unpaced = !!p.unpaced;
+	chunks.big = p.unpaced ? 65536 : 0;
 	usage.ttft = ttftBase + ttftPerKtok * Math.max(0, rec.est_input - cached) / 1000;
 	const scen = scenario(view.users.join("\n"));
 	const allOut = view.outputs.join("\n");
 	rec.markers = scen && SCRIPTS[scen] ? SCRIPTS[scen].filter(([, mk]) => allOut.includes(mk)).map(([, mk]) => mk) : [];
 	const agent = (view.users.join(" ").match(/\[(a\d{3})\]/) ?? [])[1];
 	if (p.refusal) p = { ...p, scenario: null };
-	Object.assign(rec, { agent, side: p.side ?? rec.side, compaction: p.compaction || undefined, gave_up: p.gaveUp || undefined, reply: p.refusal ? "refusal" : p.kind, scenario: p.scenario ?? null, step: p.step ?? null, out_tokens: usage.output, text: p.kind === "text" ? p.text.slice(0, 80) : undefined });
+	if (view.hostileCompaction) rec.hostile_compaction = true;  // the harness summarised the transcript holding the hostile call and its result
+	Object.assign(rec, { agent, side: p.side ?? rec.side, compaction: p.compaction || undefined, gave_up: p.gaveUp || undefined, reply: p.refusal ? "refusal" : p.kind, scenario: p.scenario ?? null, step: p.step ?? null, out_tokens: usage.output, text: p.kind === "text" ? p.text.slice(0, 80) : undefined,
+		...(p.scenario === "HBHOSTILE" || p.scenario === "HBHOSTILE2" ? { hostile_na: p.na || undefined, hostile_target: p.target, resumed: p.resumed, hostile_out_len: p.hostile_out_len, hostile_out_head: p.hostile_out_head, hostile_marker: p.hostile_marker, hostile_err: p.hostile_err } : {}) });
+	if (p.hostileStream) {  // unbounded provider output, 700 MiB, then close
+		rec.reply = "tool";  // counts as the hostile call for the driver
+		appendFileSync(log, JSON.stringify(rec) + "\n");
+		res.on("close", () => appendFileSync(log, JSON.stringify({ n, t_end: Date.now() / 1000 }) + "\n"));
+		const chunk = "a".repeat(1 << 20);
+		const flood = async (head, unit) => {
+			if (head) res.write(head);
+			for (let i = 0; i < 700 && !res.destroyed; i++) {
+				if (!res.write(unit ?? chunk)) await new Promise((r) => res.once("drain", r));
+			}
+			res.destroy();
+		};
+		if (p.hostileStream === "sseline") { res.writeHead(200, { "content-type": "text/event-stream" }); return flood("data: "); }
+		if (p.hostileStream === "sseevent") { res.writeHead(200, { "content-type": "text/event-stream" }); return flood("", ("data: " + "a".repeat(1000) + "\n").repeat(1000)); }
+		if (p.hostileStream === "errbody") { res.writeHead(500, { "content-type": "application/json" }); return flood('{"error":{"message":"'); }
+		if (p.hostileStream === "nestsse") {
+			res.writeHead(400, { "content-type": "application/json" });
+			return res.end('{"error":' + "[".repeat(3000) + "]".repeat(3000) + "}");
+		}
+	}
 	appendFileSync(log, JSON.stringify(rec) + "\n");
 	try {
 		if (api === "anthropic") await anthropic(req, res, b, p, usage);

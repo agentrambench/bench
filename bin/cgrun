@@ -9,6 +9,7 @@ rc=$?
   echo "rc $rc"
   echo "leftover_procs $(grep -cv "^$$\$" "$cg/cgroup.procs")"
   echo "memory_peak $(cat "$cg/memory.peak")"
+  oom=$(sed -n 's/^oom_kill //p' "$cg/memory.events"); echo "oom_kill ${oom:-0}"
   echo "swap_peak $(cat "$cg/memory.swap.peak" 2>/dev/null || echo 0)"
   cat "$cg/cpu.stat"
 } > "$out"

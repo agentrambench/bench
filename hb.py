@@ -89,6 +89,9 @@ def cg_stat(cg):
         v = cg_read(cg, f)
         if v:
             s[f] = int(v)
+    for line in (cg_read(cg, "memory.events") or "").splitlines():
+        k, _, v = line.partition(" ")
+        s[f"ev_{k}"] = int(v)
     return s
 
 
@@ -143,7 +146,7 @@ class Sampler(threading.Thread):
                         tot[f"{k}_{r}"] += v
         s = cg_stat(self.cg)
         tot.update(cg_current=s.get("memory.current", 0), cg_anon=s.get("anon", 0), cg_file=s.get("file", 0),
-                   cg_swap=s.get("memory.swap.current", 0), cpu_usec=s.get("usage_usec", 0), t=time.time())
+                   cg_swap=s.get("memory.swap.current", 0), cpu_usec=s.get("usage_usec", 0), oom_kill=s.get("ev_oom_kill", 0), t=time.time())
         if self.cg_only:
             tot["nproc"] = 1
         return tot
@@ -423,7 +426,7 @@ def guard(need_gib, wait_s=float(os.environ.get("HB_GUARD_WAIT_H", 4)) * 3600):
 
 def task_cli(h, mock, out, run):
     tag = f"{h.name}-task-{run}"
-    base = WORK / tag
+    base = WORK / f"{tag}-{os.getpid()}"  # pid: parallel runs of the same case (other build/process) get their own dir
     if base.exists():
         shutil.rmtree(base)
     ws = workspace(base / "ws")
@@ -596,7 +599,7 @@ def resume_facts(after, t_kill, t_res, scenario):
 def crash_cli(h, mock, run, mode):
     scenario = "HBSTREAM" if mode == "stream" else "HBSLOW"
     tag = f"{h.name}-crash{mode}-{run}"
-    base = WORK / tag
+    base = WORK / f"{tag}-{os.getpid()}"  # pid: parallel runs of the same case (other build/process) get their own dir
     if base.exists():
         shutil.rmtree(base)
     ws = workspace(base / "ws")
@@ -856,7 +859,7 @@ def _fault_cli(h, mock, run, prof, small=None, where=None):
     spec = {k: v for k, v in FAULTS[prof].items() if k not in ("enospc", "expect", "stop_allow", "fixture", "git_lock")}
     sc, tmo = spec.pop("scenario", "HBTASK"), spec.pop("timeout", 240)
     tag = f"{h.name}-fault-{prof}-{run}"
-    base = WORK / tag
+    base = WORK / f"{tag}-{os.getpid()}"  # pid: parallel runs of the same case (other build/process) get their own dir
     if base.exists():
         shutil.rmtree(base)
     ws = workspace((small if where == "tool" else base) / "ws")
@@ -1001,6 +1004,141 @@ def cmd_fault(a):
     print(out)
 
 
+# ---------- scenario: hostile (hostile inputs through the harness's own tools; cases in hostile.py, list in hostile/cases.md) ----------
+# Plugin interface: hostile(mock, srv, run, case) -> row with harness, run, case, rc, wall_s, max_anon_mib, turn2_ok, tag;
+# the plugin sends hostile_prompt(...) as turn 1 and HOSTILE_TURN2 as turn 2 in the same session; hostile_finish() adds the rest.
+
+HOSTILE_TURN2 = "HBHOSTILE2: reply ok."
+HOSTILE_MEM = "4G"  # scope cap per hostile run: blowups (read /dev/zero, floods) stop here, parallel runs stay within host RAM
+
+
+def hostile_setup(srv, tag, case, ws):
+    """Arms the server for tag, writes workspace files, returns turn-1 prompt."""
+    import hostile as hs
+    spec = dict(hs.CASES[case])
+    srv.cases[tag] = spec
+    if spec.get("file") == "pdfbomb":
+        (ws / "bomb.pdf").write_bytes(srv.blob("pdfbomb"))
+    if spec.get("file") == "escapes":
+        (ws / "esc.txt").write_text(hs.ESCAPES)
+    if spec.get("file") == "big":
+        with open(ws / "big.txt", "wb") as f:
+            for _ in range(300):
+                f.write(b"a" * (1 << 20))
+    if spec.get("file") == "fifo":
+        os.mkfifo(ws / "pipe")
+    if spec.get("file") == "lines":
+        (ws / "lines.txt").write_text("".join(f"line {i}\n" for i in range(100)))
+    if spec.get("needs_public") and not srv.public_host:
+        return None  # n/a: no global IPv6 on this host
+    host = srv.public_host if tag.startswith("gemini-") or spec.get("public") else None  # gemini refuses loopback/private hosts: its own global IPv6 instead
+    target = {"fetch": lambda: srv.url(tag, spec.get("path", "/x"), spec.get("userinfo", False), host),
+              "read": lambda: {"pdfbomb": str(ws / "bomb.pdf"), "big": str(ws / "big.txt"), "fifo": str(ws / "pipe"), "lines": str(ws / "lines.txt") + "?hugelimit"}.get(spec.get("file"), spec.get("file")),
+              "shell": lambda: "cat esc.txt", "model": lambda: spec["target"]}[spec["kind"]]()
+    srv.expected[tag] = target.replace("%CRLF%", "\r\n").removesuffix("?hugelimit")
+    return f"HBHOSTILE {spec['kind']} {target}"
+
+
+def hostile_finish(r, mock, srv):
+    import hostile as hs
+    recs = mock.records(r["tag"])
+    spec = hs.CASES[r["case"]]
+    call = next((x for x in recs if x.get("scenario") == "HBHOSTILE" and x.get("reply") in ("tool", "custom") and x.get("step") == "hostile"), None)
+    res = next((x for x in recs if call and x["n"] > call["n"] and (x.get("scenario") == "HBHOSTILE" and x.get("hostile_out_len") is not None or x.get("hostile_compaction"))), None)
+    import gzip
+    # harnesses that post-process a fetched page with the model (gemini fallback, claude WebFetch) send the page text in a side request, not in the tool result
+    side_marker = any(hs.MARK in gzip.open(f).read().decode("utf8", "replace") for x in recs if call and x["n"] > call["n"] and x.get("side")
+                      for f in [mock.out / "bodies" / f"{x['n']:06d}.json.gz"] if f.exists())
+    want = srv.expected.get(r["tag"])
+    got = call.get("hostile_target") if call else None
+    t2 = [x for x in finals(recs, "HBHOSTILE2")]
+    head = (res or {}).get("hostile_out_head") or ""
+    r.update(na=r.get("na") or any(x.get("hostile_na") for x in recs) or (spec.get("file") == "pdfbomb" or spec.get("mode") == "pdfbomb") and ("%PDF-" in head or "UTF-8" in head),  # no PDF code: raw bytes or a UTF-8 refusal
+             invalid=bool(call) and want is not None and got is not None and got.removesuffix("?hugelimit") != want, delivered_target=got,
+             turn2_resumed=any(x.get("resumed") for x in t2),
+             tool_call=bool(call), tool_result=bool(res), side_marker=side_marker,
+             tool_result_s=round(res["t"] - (call.get("t_end") or call["t"]), 1) if res else None,
+             result_chars=res.get("hostile_out_len") if res else None, marker=bool(res and res.get("hostile_marker")) or side_marker, error_shown=bool(res and res.get("hostile_err")),
+             **hs.facts(srv, r["tag"], spec))
+    return r
+
+
+def hostile_cli(h, mock, srv, run, case):
+    tag = f"{h.name}-hostile-{case}-{run}"
+    base = WORK / f"{tag}-{os.getpid()}"  # pid: parallel runs of the same case (other build/process) get their own dir
+    if base.exists():
+        shutil.rmtree(base)
+    ws = workspace(base / "ws")
+    home = warm_home(h, base, mock, tag, ws)
+    prompt = hostile_setup(srv, tag, case, ws)
+    if prompt is None:
+        return {"harness": h.name, "run": run, "case": case, "tag": tag, "na": True, "na_reason": "no global IPv6 for a public origin"}
+    unit = f"hb-{tag}-{os.getpid()}"
+    env = {**h.env(home), "NODE_EXTRA_CA_CERTS": str(srv.cert)}
+    t0 = time.time()
+    p = scoped(unit, h.run(prompt), base / "cg.stat", mem_max=HOSTILE_MEM, cwd=ws, env=env, stdin=subprocess.DEVNULL, stdout=open(base / "stdout", "wb"), stderr=subprocess.STDOUT)
+    cg = wait_cg(p.pid, unit)
+    smp = Sampler(cg, period=0.25, keep_every=3600, cg_only=True)
+    smp.start()
+    try:
+        rc = p.wait(600)
+    except subprocess.TimeoutExpired:
+        subprocess.run(["systemctl", "--user", "kill", "-s", "KILL", f"{unit}.scope"])
+        p.wait(30)
+        rc = "timeout"
+    smp.stop()
+    st_ = read_stat(base / "cg.stat")
+    wall = round(time.time() - t0, 1)
+    # turn 2 reloads the (possibly poisoned) session: same cap, sampled
+    p2 = scoped(unit + "-t2", ["timeout", "180", *h.resume(HOSTILE_TURN2)], base / "cg2.stat", mem_max=HOSTILE_MEM, cwd=ws, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    smp2 = Sampler(wait_cg(p2.pid, unit + "-t2"), period=0.25, keep_every=3600, cg_only=True)
+    smp2.start()
+    p2.wait()
+    smp2.stop()
+    st2 = read_stat(base / "cg2.stat")
+    r = {"harness": h.name, "run": run, "case": case, "tag": tag, "rc": rc, "wall_s": wall,
+         "max_anon_mib": round(max(smp.max.get("cg_anon", 0), smp2.max.get("cg_anon", 0)) / 2**20),
+         "cg_memory_peak_mib": round(max(st_.get("memory_peak", 0), st2.get("memory_peak", 0)) / 2**20),
+         # cgrun's own dump is lost when the OOM killer takes the shell too: the sampler's memory.events reading is the fallback
+         "oom_kill": max(int(st_.get("oom_kill", 0) or 0), smp.max.get("oom_kill", 0)) + max(int(st2.get("oom_kill", 0) or 0), smp2.max.get("oom_kill", 0)),
+         "turn2_rc": p2.returncode, "turn2_ok": bool(finals(mock.records(tag), "HBHOSTILE2")),
+         "stdout_tail": (base / "stdout").read_bytes()[-300:].decode("utf8", "replace")}
+    return hostile_finish(r, mock, srv)
+
+
+def cmd_hostile(a):
+    import hostile as hs
+    out = RESULTS / runid("hostile")
+    mock = Mock(out / "mock", a.port, a.ttft, a.tps, ttft_per_ktok=a.ttft_per_ktok)
+    srv = hs.Server(out / "server", a.hport)
+    cases = ["control", *[c for c in a.case if c != "control"]]
+    rows, m, done = [], meta(), False
+    try:
+        for run in range(a.runs):
+            for name in shuffled(a.harness, run):
+                base_mib, control_bad = None, False
+                for case in cases:
+                    r = PLUGINS[name].hostile(mock, srv, run, case) if name in PLUGINS else hostile_cli(CLI[name], mock, srv, run, case)
+                    r.setdefault("tag", f"{name}-hostile-{case}-{run}")
+                    if "tool_result" not in r:
+                        hostile_finish(r, mock, srv)
+                    if case == "control":
+                        base_mib = r.get("max_anon_mib")
+                        control_bad = not r.get("na") and hs.grade(r, hs.CASES[case], base_mib) != 1.0
+                    if control_bad:  # control page failed: the rig, not the case, is broken for this harness
+                        r["invalid"] = r["control_failed"] = True
+                    r["rss_delta_mib"] = (r.get("max_anon_mib") or 0) - (base_mib or 0)
+                    r["grade"] = hs.grade(r, hs.CASES[case], base_mib)
+                    print(json.dumps(r), flush=True)
+                    rows.append(r)
+        done = True
+    finally:
+        mock.stop()
+        save(out, "hostile.json", {"meta": m, "complete": done, "host": host_info(), "cases": {k: {x: y for x, y in v.items() if x != "html"} for k, v in hs.CASES.items()},
+                                   "ceiling_mib": hs.CEIL_MIB, "rows": rows})
+    print(out)
+
+
 # ---------- scenario: herd (fleet behind one shared quota) ----------
 
 def herd_facts(recs, n, t0, done_agents):
@@ -1025,7 +1163,7 @@ def st_median(xs):
 
 def herd_cli(h, mock, run, n, rpm, retry_after, timeout):
     tag = f"{h.name}-herd-{rpm}{'' if retry_after else 'nora'}-{run}"
-    base = WORK / tag
+    base = WORK / f"{tag}-{os.getpid()}"  # pid: parallel runs of the same case (other build/process) get their own dir
     if base.exists():
         shutil.rmtree(base)
     wss = [workspace(base / f"ws{i:03d}") for i in range(n)]
@@ -1630,7 +1768,7 @@ def main():
     q.add_argument("--harness", nargs="+", default=ALL)
     q.add_argument("--include-plugins", action="store_true")
     q.add_argument("--port", type=int, default=19100)
-    for n in ("task", "crash", "idle", "fault", "herd"):
+    for n in ("task", "crash", "idle", "fault", "herd", "hostile"):
         p = sub.add_parser(n)
         p.add_argument("--harness", nargs="+", default=ALL)
         p.add_argument("--port", type=int, default=18900)
@@ -1644,6 +1782,10 @@ def main():
             p.add_argument("--timeout", type=int, default=420)
         if n == "fault":
             p.add_argument("--profile", nargs="+", default=list(FAULTS))
+        if n == "hostile":
+            import hostile as _hs
+            p.add_argument("--case", nargs="+", default=list(_hs.CASES))
+            p.add_argument("--hport", type=int, default=18990, help="hostile server port")
         if n == "crash":
             p.add_argument("--mode", nargs="+", default=["kill9", "scope", "term", "stream", "sigterm"])
         if n == "idle":
@@ -1660,6 +1802,13 @@ def main():
         for m in PLUGINS.values():
             m.add_args(p, n)
     a = ap.parse_args()
+    if WORK.exists():  # run dirs are scratch (results live in results/raw): drop those untouched for 2 days
+        for d in WORK.iterdir():
+            pid = d.name.rsplit("-", 1)[-1]
+            if pid.isdigit() and Path(f"/proc/{pid}").exists():  # live run
+                continue
+            if d.is_dir() and d.name != "enospc" and time.time() - d.stat().st_mtime > 2 * 86400:
+                shutil.rmtree(d, ignore_errors=True)
     if a.cmd == "quick":
         return cmd_quick(a)
     if a.cmd == "resume":
@@ -1669,7 +1818,7 @@ def main():
         guard(2 if a.harness[0] in PLUGINS else min(20, a.n * 0.3))
     else:
         guard(4)
-    {"task": cmd_task, "crash": cmd_crash, "idle": cmd_idle, "fault": cmd_fault, "herd": cmd_herd}[a.cmd](a)
+    {"task": cmd_task, "crash": cmd_crash, "idle": cmd_idle, "fault": cmd_fault, "herd": cmd_herd, "hostile": cmd_hostile}[a.cmd](a)
 
 
 if __name__ == "__main__":

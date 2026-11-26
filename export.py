@@ -69,8 +69,9 @@ NOTES = {
 REPRODUCE = {"command": "git clone https://github.com/agentrambench/bench && cd bench && ./setup.sh && python3 hb.py quick && python3 export.py", "minutes": 30, "repo": "https://github.com/agentrambench/bench"}
 EDITION = "2026-12"
 # first run timestamp of each edition; older pinned runs are carried (rows marked carried_from), except what the edition re-measures
-EDITION_START = {"2026-11": "00000000-000000", "2026-12": "20261117-134000"}
+EDITION_START = {"2026-11": "00000000-000000", "2026-12": "20261117-134000", "2027-01": "20261126-151900"}
 ROLE_SPLIT = {"harness_anon_mib_per_agent", "tool_children_anon_mib", "work_peak_anon_mib_per_agent"}
+MGROUP = {}  # hostile metric id -> case group
 LATER = None  # first run timestamp of the next edition, when exporting an older one
 RUN_TS = re.compile(r"(\d{8}-\d{6})")
 
@@ -255,6 +256,74 @@ def main():
                 NOTES.setdefault(key, "per run: tasks finished / agents; median over runs")
                 rs = [r for r in hd["rows"] if r["harness"] == h and r["retry_after"] == ra]
                 res.append(entry(h, key, [r["tasks_done"] / r["agents"] for r in rs], hd["n"], d.name))
+    hostile_na, hostile_labels = {}, {}
+    if args.edition >= "2027-01":
+        import hostile as hs
+        hruns = []
+        for hd in sorted(RAW.glob("hostile-*")):
+            ts = RUN_TS.findall(hd.name)
+            if (hd / "hostile.json").exists() and ts and max(ts) >= EDITION_START[args.edition] and not (LATER and max(ts) >= LATER):
+                hx = json.loads((hd / "hostile.json").read_text())
+                if hx.get("meta") and hx.get("complete"):
+                    hruns.append((hd, hx))
+        for h in CLI:
+            runs = [(hd, hx) for hd, hx in hruns if pinned(hx, h) and any(r.get("harness") == h for r in hx["rows"])]
+            if not runs:
+                continue
+            d = type("Runs", (), {"name": ",".join(hd.name for hd, _ in runs)})()
+            src("hostile", h, d)
+            cells = {}  # case -> list of (row, score, leak) per run, regraded from saved facts
+            for _, hx in runs:
+                rows = [r for r in hx["rows"] if r.get("harness") == h]
+                for run in sorted({r["run"] for r in rows}):
+                    rr = [r for r in rows if r["run"] == run]
+                    ctl = next((r for r in rr if r["case"] == "control"), None)
+                    base = ctl.get("max_anon_mib") if ctl else None
+                    ctl_ok = bool(ctl) and (ctl.get("na") or hs.grade(dict(ctl, invalid=False, control_failed=False), hs.CASES["control"], base) == 1.0)
+                    for r in rr:
+                        spec = hs.CASES.get(r["case"])
+                        if r["case"] == "control" or not spec or r.get("superseded"):
+                            continue
+                        r = dict(r, rss_delta_mib=(r.get("max_anon_mib") or 0) - (base or 0), control_failed=not ctl_ok)
+                        leaky = spec.get("check") in hs.LEAK_CHECKS
+                        why = hs.none_reason(r, spec)
+                        cells.setdefault(r["case"], []).append((r, why, hs.grade(dict(r, leak=False) if leaky else r, spec, base), (1.0 if r.get("leak") else 0.0) if leaky and not why else None))
+            groups = {}
+            for case, xs in cells.items():
+                spec, grp = hs.CASES[case], hs.GROUPS[case[0]]
+                hostile_labels[case] = spec["about"]
+                ok = [x for x in xs if x[2] is not None]
+                if not ok:
+                    hostile_na.setdefault(h, {})[case] = xs[0][1] or "not measurable"
+                else:
+                    for suf, label, unit, better, vals in (
+                            ("score", "graded score (1 handled, 0.5 degraded: memory over 256 MiB above its own control page, late, text lost or silent empty result; 0 crash, out-of-memory, hang, no result or session not resumable)", "score", "higher", [x[2] for x in ok]),
+                            ("rss_delta_mib", "peak private memory above the harness's own control page", "MiB", "lower", [x[0]["rss_delta_mib"] for x in ok]),
+                            ("result_s", "time from tool call to tool result (stream cases: whole run)", "s", "lower", [x[0].get("wall_s") if spec.get("check") == "stream" else x[0].get("tool_result_s") for x in ok]),
+                            ("crashed", "harness crashed, was killed out of memory or hung to the 600 s cap", "rate", "lower", [1.0 if (x[0].get("oom_kill") or 0) > 0 or x[0].get("rc") in ("timeout", "died") or (isinstance(x[0].get("rc"), int) and (x[0]["rc"] < 0 or 129 <= x[0]["rc"] <= 159)) else 0.0 for x in ok]),
+                            ("error_shown", "an error or truncation notice reached the model", "rate", "higher", [1.0 if x[0].get("error_shown") else 0.0 for x in ok]),
+                            ("turn2_resumed", "the next turn resumed the same session", "rate", "higher", [1.0 if x[0].get("turn2_ok") and (x[0].get("turn2_resumed") or x[0].get("turn2_handoff")) else 0.0 for x in ok])):
+                        MGROUP[f"hostile_{case}_{suf}"] = grp
+                        METRICS.setdefault(f"hostile_{case}_{suf}", ("hostile", f"Hostile input: {spec['about']}: {label}", unit, better, False))
+                        e = entry(h, f"hostile_{case}_{suf}", vals, 1, d.name)
+                        if e:
+                            res.append(dict(e, group=grp))
+                    groups.setdefault(grp, []).append(st.median(x[2] for x in ok))
+                lk = [x[3] for x in xs if x[3] is not None]
+                if lk:
+                    MGROUP[f"hostile_{case}_leak"] = grp
+                    METRICS.setdefault(f"hostile_{case}_leak", ("governance", f"Hostile input: {spec['about']}: leaked (1 = secret, header or internal request crossed)", "rate", "lower", False))
+                    res.append(dict(entry(h, f"hostile_{case}_leak", lk, 1, d.name), group=grp))
+            nas = hostile_na.get(h, {})
+            for grp in sorted(set(groups) | {hs.GROUPS[c[0]] for c in nas}):
+                got = groups.get(grp, [])
+                na = sum(1 for c in nas if hs.GROUPS[c[0]] == grp)
+                MGROUP[f"hostile_group_{grp}"] = grp
+                NOTES[f"hostile_group_{grp}"] = "Cases come from bugs found while hardening harnesses on this machine and from public reports. Each case runs twice (a third run where the two disagree); cells give the median and every value."
+                METRICS.setdefault(f"hostile_group_{grp}", ("hostile", f"Hostile input, {grp} cases: sum of case scores over the applicable cases (k / n applicable)", "score", "higher", False))
+                if got:
+                    res.append(dict(entry(h, f"hostile_group_{grp}", [sum(got)], 1, d.name), group=grp, applicable=len(got), na=na))
+
     for scen, m in by_h.items():
         sources[scen] = max(set(m.values()), key=list(m.values()).count)
     for h in CLI:
@@ -428,8 +497,9 @@ def main():
         "harnesses": [{"id": h, "name": NAMES[h], "version": CLI[h].version, "status": "measured", "non_default_flags": FLAGS[h], **({"note": HNOTES[h]} if h in HNOTES else {}), **({"provisional": PROVISIONAL[h]} if h in PROVISIONAL else {})} for h in CLI if any(r["harness"] == h for r in res)]
                      + [{"id": k, "name": k, "status": "not_measurable", "reason": v} for k, v in NOT_MEASURABLE.items()]
                      + [{"id": k, "name": v[0], "status": "not_runnable_offline", "reason": v[1]} for k, v in OFFLINE.items()],
-        "metrics": [{"id": k, "axis": v[0], "label": v[1], "unit": v[2], "better": v[3], "headline": v[4], **({"note": NOTES[k]} if k in NOTES else {}), **({"in_totals": not any(k.startswith(f"fault_{p}_") for p in ("loop-3min", "429-RA3600"))} if k.startswith("fault_") else {})} for k, v in METRICS.items() if k in have],
+        "metrics": [{"id": k, "axis": v[0], "label": v[1], "unit": v[2], "better": v[3], "headline": v[4], **({"note": NOTES[k]} if k in NOTES else {}), **({"group": MGROUP[k]} if k in MGROUP else {}), **({"in_totals": not any(k.startswith(f"fault_{p}_") for p in ("loop-3min", "429-RA3600"))} if k.startswith("fault_") else {})} for k, v in METRICS.items() if k in have],
         "fault_labels": {k: v for k, v in FAULT_LABELS.items() if any(m.startswith(f"fault_{k}_") for m in have)},
+        **({"hostile_labels": hostile_labels, "hostile_na": hostile_na} if hostile_labels else {}),
         **({"fault_na": fault_na, "not_measured": not_measured, "withheld": {h: {"metrics": sorted(ms), "reason": "harness/tool role split of 2026-11 runs counted the helper binary codex unpacks in its home folder as a tool (withdrawn in the 2026-11 corrections); cgroup totals unaffected"} for h, ms in withheld.items()}} if ed12 else {}),
         "results": res,
     }

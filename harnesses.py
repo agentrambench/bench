@@ -44,7 +44,7 @@ class Claude(Harness):
                "projects": {str(w): {"hasTrustDialogAccepted": True, "hasCompletedProjectOnboarding": True, "allowedTools": []} for w in workspaces}})
         f.write_text(json.dumps(cfg))
         (home / ".claude").mkdir(exist_ok=True)
-        (home / ".claude/settings.json").write_text(json.dumps({"skipDangerousModePermissionPrompt": True}))
+        (home / ".claude/settings.json").write_text(json.dumps({"skipDangerousModePermissionPrompt": True, "skipWebFetchPreflight": True}))  # preflight = claude.ai domain check, unreachable on the mock rig
 
     def env(self, home):
         return {**base_env(home), "ANTHROPIC_BASE_URL": self.url, "ANTHROPIC_API_KEY": KEY}
