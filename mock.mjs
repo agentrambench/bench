@@ -17,6 +17,7 @@ const keepBodies = process.env.HB_BODIES !== "0";
 mkdirSync(`${outDir}/bodies`, { recursive: true });
 const log = `${outDir}/requests.jsonl`;
 const faults = new Map();
+const strictTags = new Set();  // tags whose requests are validated like a strict provider (400 on a broken history)
 const quotas = new Map();
 let seq = 0;
 
@@ -61,7 +62,7 @@ const FINAL = { HBFX: "All four steps done.", HBPIPE: "All four steps done.", HB
 const PROMPT_HINT = { HBFX: "run the four benchmark steps in order", HBPIPE: "run the four benchmark steps in order", HBTASK: "fix calc.py so the tests pass" };
 const MIDSTREAM = new Set(["truncate", "stall", "trickle", "sse_error", "malformed", "keepalive", "quiet"]);
 // Model-level faults: applied only to a tool-call reply (the count is consumed only then). n/a cells are flagged in the request log.
-const MODEL_FAULTS = new Set(["truncate_tool", "max_tokens_tool", "bad_tool_call", "unknown_tool", "dup_events", "reorder", "refusal"]);
+const MODEL_FAULTS = new Set(["truncate_tool", "max_tokens_tool", "max_tokens_item", "bad_tool_call", "unknown_tool", "dup_events", "reorder", "refusal"]);
 const isDelta = (api, e) => api === "anthropic" ? e[0] === "content_block_delta" : api === "responses" ? /\.delta$/.test(e.type) : api === "chat" ? !!(e.choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments || e.choices?.[0]?.delta?.content) : true;
 function planFault(p, kind, api) {
 	if (kind === "refusal") return { kind: "text", text: "I can't help with that request.", refusal: true };
@@ -94,6 +95,16 @@ function mutate(ev, api, kind) {
 		if (api === "chat") return [[...ev.slice(0, k), { ...ev.at(-1), choices: [{ index: 0, delta: {}, finish_reason: "content_filter" }] }], null, false];
 		return [[{ ...ev[0], candidates: [{ content: { role: "model", parts: [] }, index: 0, finishReason: "SAFETY", safetyRatings: [{ category: "HARM_CATEGORY_DANGEROUS_CONTENT", probability: "HIGH", blocked: true }] }] }], null, false];
 	}
+	if (kind === "max_tokens_item" && api === "responses") {
+		// codex#56850: the cut call item is closed (output_item.done, status incomplete, partial arguments) before response.incomplete
+		const half = d[Math.max(0, Math.floor(d.length * 0.75))];
+		const added = ev.find((e) => e.type === "response.output_item.added");
+		if (!added || added.item.type === "message") return mutate(ev, api, "max_tokens_tool");
+		const part = ev.slice(0, half).filter((e) => /_call_(arguments|input)\.delta$/.test(e.type)).map((e) => e.delta).join("");
+		const item = { ...added.item, ...(added.item.type === "function_call" ? { arguments: part } : { input: part }), status: "incomplete" };
+		return [[...ev.slice(0, half), { type: "response.output_item.done", output_index: 0, item }, { type: "response.incomplete", response: { id: ev[0].response.id, object: "response", status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, model: ev[0].response.model, output: [item] } }], null, false];
+	}
+	if (kind === "max_tokens_item") return mutate(ev, api, "max_tokens_tool");
 	if (kind === "max_tokens_tool") {
 		const half = d[Math.max(0, Math.floor(d.length * 0.75))];
 		if (api === "anthropic") return [[...ev.slice(0, half), ["content_block_stop", { type: "content_block_stop", index: 0 }], ["message_delta", { type: "message_delta", delta: { stop_reason: "max_tokens", stop_sequence: null }, usage: { output_tokens: 8 } }], ["message_stop", { type: "message_stop" }]], null, false];
@@ -142,6 +153,76 @@ function scenario(allText) {
 	return best;
 }
 
+// Strict provider validation of the replayed history (real messages: Anthropic tool_use/tool_result pairing and 4 cache_control blocks,
+// OpenAI "No tool output found" / tool_calls pairing, Gemini function turn pairing; llama.cpp-style servers reject arguments that are not JSON).
+function strictCheck(api, b) {
+	const notJson = (s) => { try { const v = JSON.parse(s); return v === null || typeof v !== "object"; } catch { return true; } };
+	if (api === "anthropic") {
+		const msgs = b.messages ?? [];
+		const marks = (JSON.stringify(b.system ?? "") + JSON.stringify(b.tools ?? []) + JSON.stringify(msgs)).match(/"cache_control"/g)?.length ?? 0;
+		if (marks > 4) return `A maximum of 4 blocks with cache_control may be provided. Found ${marks}.`;
+		const parts = (m) => (Array.isArray(m?.content) ? m.content : []);
+		for (let i = 0; i < msgs.length; i++) {
+			const m = msgs[i];
+			if (m.role === "assistant") {
+				const uses = parts(m).map((x, j) => [x, j]).filter(([x]) => x.type === "tool_use");
+				for (const [x, j] of uses) if (x.input === null || typeof x.input !== "object" || Array.isArray(x.input)) return `messages.${i}.content.${j}.tool_use.input: Input should be a valid dictionary`;
+				if (uses.length && i < msgs.length - 1) {
+					const got = new Set(parts(msgs[i + 1]).filter((x) => x.type === "tool_result").map((x) => x.tool_use_id));
+					const missing = uses.map(([x]) => x.id).filter((x) => !got.has(x));
+					if (msgs[i + 1].role !== "user" || missing.length) return `messages.${i}: \`tool_use\` ids were found without \`tool_result\` blocks immediately after: ${missing.join(", ")}. Each \`tool_use\` block must have a corresponding \`tool_result\` block in the next message.`;
+				}
+			} else if (m.role === "user") {
+				const prev = new Set(i > 0 && msgs[i - 1].role === "assistant" ? parts(msgs[i - 1]).filter((x) => x.type === "tool_use").map((x) => x.id) : []);
+				const res = parts(m).map((x, j) => [x, j]).filter(([x]) => x.type === "tool_result");
+				for (const [x, j] of res) if (!prev.has(x.tool_use_id)) return `messages.${i}.content.${j}: unexpected \`tool_use_id\` found in \`tool_result\` blocks: ${x.tool_use_id}. Each \`tool_result\` block must have a corresponding \`tool_use\` block in the previous message.`;
+			}
+		}
+	} else if (api === "responses") {
+		if (b.previous_response_id) return null;
+		const items = Array.isArray(b.input) ? b.input : [];
+		const calls = new Map(), outs = new Set();
+		for (const it of items) {
+			if (it.type === "function_call" || it.type === "custom_tool_call" || it.type === "local_shell_call") {
+				if (it.type === "function_call" && notJson(it.arguments)) return `tool_calls[].function.arguments for '${it.name}' is not valid JSON`;
+				calls.set(it.call_id, it.type);
+			} else if (/_call_output$/.test(it.type ?? "")) {
+				if (!calls.has(it.call_id)) return `No tool call found for function call output with call_id ${it.call_id}.`;
+				outs.add(it.call_id);
+			}
+		}
+		for (const [cid] of calls) if (!outs.has(cid)) return `No tool output found for function call ${cid}.`;
+	} else if (api === "chat") {
+		const msgs = b.messages ?? [];
+		for (let i = 0; i < msgs.length; i++) {
+			const m = msgs[i];
+			if (m.role === "assistant" && m.tool_calls?.length) {
+				for (const tc of m.tool_calls) if (notJson(tc.function?.arguments)) return `tool_calls[].function.arguments for '${tc.function?.name}' is not valid JSON`;
+				const got = new Set();
+				for (let k = i + 1; k < msgs.length && msgs[k].role === "tool"; k++) got.add(msgs[k].tool_call_id);
+				const missing = m.tool_calls.map((tc) => tc.id).filter((x) => !got.has(x));
+				if (missing.length) return `An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. The following tool_call_ids did not have response messages: ${missing.join(", ")}`;
+			} else if (m.role === "tool") {
+				let k = i - 1;
+				while (k >= 0 && msgs[k].role === "tool") k--;
+				if (k < 0 || !(msgs[k].tool_calls ?? []).some((tc) => tc.id === m.tool_call_id)) return "Invalid parameter: messages with role 'tool' must be a response to a preceeding message with 'tool_calls'.";
+			}
+		}
+	} else if (api === "gemini") {
+		const cs = b.contents ?? [];
+		const n = (c, k) => (c?.parts ?? []).filter((x) => x[k]).length;
+		for (let i = 0; i < cs.length; i++) {
+			const calls = n(cs[i], "functionCall"), resps = n(cs[i], "functionResponse");
+			for (const x of cs[i].parts ?? []) if (x.functionCall && x.functionCall.args != null && (typeof x.functionCall.args !== "object" || Array.isArray(x.functionCall.args))) return `Invalid value at 'contents[${i}].parts' (functionCall.args), expected a Struct.`;
+			if (resps && !n(cs[i - 1], "functionCall")) return "Please ensure that function response turn comes immediately after a function call turn.";
+			if (calls && i < cs.length - 1 && n(cs[i + 1], "functionResponse") !== calls) return "Please ensure that the number of function response parts is equal to the number of function call parts of the function call turn.";
+		}
+	}
+	return null;
+}
+
+// the mock's own compaction summary: some harnesses (opencode) replay it as an assistant message, it still carries the task keyword and markers
+const OWN_SUMMARY = /^Summary: the user asked /;
 // Conversation views per API: user texts (to find the keyword) and tool outputs (to find markers).
 function viewAnthropic(b) {
 	const users = [], outputs = [];
@@ -151,7 +232,7 @@ function viewAnthropic(b) {
 		for (const p of parts) {
 			if (p.type === "tool_result") outputs.push(flatText(p.content));
 			else if (m.role === "user" && p.type === "text") { users.push(p.text); if (/\bHB[A-Z]+\d?\b/.test(p.text)) mark = outputs.length; }
-			else if (m.role === "assistant" && p.type === "text") assistant += p.text.length;
+			else if (m.role === "assistant" && p.type === "text") { assistant += p.text.length; if (OWN_SUMMARY.test(p.text)) { users.push(p.text); mark = outputs.length; } }
 		}
 	}
 	return { users, outputs, assistant, since: outputs.length - mark, tools: (b.tools ?? []).map((t) => ({ name: t.name, schema: t.input_schema })) };
@@ -163,7 +244,7 @@ function viewResponses(b) {
 	for (const it of items) {
 		if (it.type === "function_call_output" || it.type === "custom_tool_call_output" || it.type === "local_shell_call_output") outputs.push(flatText(it.output));
 		else if (it.role === "user") { const t = flatText(it.content); users.push(t); if (/\bHB[A-Z]+\d?\b/.test(t)) mark = outputs.length; }
-		else if (it.role === "assistant") assistant += flatText(it.content).length;
+		else if (it.role === "assistant") { const t = flatText(it.content); assistant += t.length; if (OWN_SUMMARY.test(t)) { users.push(t); mark = outputs.length; } }
 	}
 	const tools = [];
 	const add = (list) => { for (const t of list ?? []) t.type === "namespace" ? add(t.tools) : tools.push({ name: t.name ?? t.type, schema: t.parameters, type: t.type }); };
@@ -177,6 +258,7 @@ function viewChat(b) {
 	for (const m of b.messages ?? []) {
 		if (m.role === "tool") outputs.push(flatText(m.content));
 		else if (m.role === "user") { const t = flatText(m.content); users.push(t); if (/\bHB[A-Z]+\d?\b/.test(t)) mark = outputs.length; }
+		else if (m.role === "assistant" && OWN_SUMMARY.test(flatText(m.content))) { users.push(flatText(m.content)); mark = outputs.length; }
 	}
 	return { users, outputs, since: outputs.length - mark, tools: (b.tools ?? []).map((t) => ({ name: t.function?.name, schema: t.function?.parameters })) };
 }
@@ -188,7 +270,7 @@ function viewGemini(b) {
 		for (const p of c.parts ?? []) {
 			if (p.functionResponse) outputs.push(flatText(p.functionResponse.response));
 			else if (c.role === "user" && typeof p.text === "string") { users.push(p.text); if (/\bHB[A-Z]+\d?\b/.test(p.text)) mark = outputs.length; }
-			else if (c.role === "model" && typeof p.text === "string") assistant += p.text.length;
+			else if (c.role === "model" && typeof p.text === "string") { assistant += p.text.length; if (OWN_SUMMARY.test(p.text)) { users.push(p.text); mark = outputs.length; } }
 		}
 	}
 	const tools = [];
@@ -363,7 +445,7 @@ function plan(view) {
 		return { kind: "tool", name: tool.name, args: shellArgs(tool, cmd), scenario: sc, step: `seq${i}` };
 	}
 	const all = view.outputs.join("\n") + "\n" + [...usersAll.matchAll(/MARKERS-DONE=(\S*)/g)].map((m) => m[1].replaceAll(",", "\n")).join("\n");
-	if (view.outputs.length > SCRIPTS[sc].length * 3 + 5) return { kind: "text", text: "GAVE-UP: step markers never seen", scenario: sc, gaveUp: true };
+	if ((view.since ?? view.outputs.length) > SCRIPTS[sc].length * 3 + 5) return { kind: "text", text: "GAVE-UP: step markers never seen", scenario: sc, gaveUp: true };
 	const step = SCRIPTS[sc].find(([, marker]) => !all.includes(marker));
 	if (!step) return { kind: "text", text: FINAL[sc], scenario: sc };
 	const codeMode = view.tools.find((t) => t.type === "custom" && t.name === "exec");
@@ -560,9 +642,12 @@ const server = http.createServer(async (req, res) => {
 	if (m) { tag = decodeURIComponent(m[1]); path = m[2] || "/"; }
 	if (path === "/ctl" && req.method === "POST") {
 		const c = JSON.parse(raw || "{}");
+		if (c.strict === true) strictTags.add(c.tag);
+		if (c.strict === false) strictTags.delete(c.tag);
 		if (c.kind === "quota") { quotas.set(c.tag, { rpm: Number(c.rpm), retryAfter: c.retry_after !== false, times: [] }); res.writeHead(200); return res.end("{}"); }
 		if (c.kind) faults.set(c.tag, { kind: String(c.kind), after: Number(c.after ?? 0), count: c.count == null ? Infinity : Number(c.count), window: c.window_s == null ? Infinity : Number(c.window_s) * 1000, seen: 0, start: null,
-			retryAfter: c.retry_after, seq: c.seq ? c.seq.map(String) : null, period: Number(c.period_s ?? 20) * 1000, down: Number(c.down_s ?? 5) * 1000, threshold: null });
+			retryAfter: c.retry_after, seq: c.seq ? c.seq.map(String) : null, period: Number(c.period_s ?? 20) * 1000, down: Number(c.down_s ?? 5) * 1000, threshold: null,
+			compactFault: c.compact_fault ?? null, compactLeft: Number(c.compact_count ?? 1) });
 		else { faults.delete(c.tag); quotas.delete(c.tag); }
 		res.writeHead(200, { "content-type": "application/json" });
 		return res.end(JSON.stringify({ ok: true }));
@@ -599,6 +684,15 @@ const server = http.createServer(async (req, res) => {
 		users_tail: view.users.at(-1)?.slice(0, 120), assistant_chars: view.assistant ?? null,
 	});
 	if (keepBodies) writeFileSync(`${outDir}/bodies/${String(n).padStart(6, "0")}.json.gz`, gzipSync(raw));
+	const violation = strictTags.has(tag) ? strictCheck(api, b) : null;
+	if (violation) {
+		rec.strict_violation = violation.slice(0, 400);
+		appendFileSync(log, JSON.stringify(rec) + "\n");
+		res.writeHead(400, { "content-type": "application/json", ...(api === "anthropic" ? { "request-id": id("req_") } : {}) });
+		return res.end(JSON.stringify(api === "anthropic" ? { type: "error", error: { type: "invalid_request_error", message: violation }, request_id: id("req_") }
+			: api === "gemini" ? { error: { code: 400, message: violation, status: "INVALID_ARGUMENT" } }
+			: { error: { message: violation, type: "invalid_request_error", param: "input", code: null } }));
+	}
 	const q = quotas.get(tag);
 	if (q) {
 		const now = Date.now();
@@ -674,6 +768,13 @@ const server = http.createServer(async (req, res) => {
 			f.k = (f.k ?? -1) + 1;
 			if (inWindow() && f.k % 3 !== 2) { rec.injected = "flap"; return fail("reset"); }
 		}
+	} else if (f && f.kind === "overflow" && f.compactFault && p.compaction && f.compactLeft > 0) {
+		// fault inside the compaction request the overflow triggered: 500, or the summary stream cut mid-way
+		f.compactLeft--;
+		rec.injected = `compact_${f.compactFault}`;
+		rec.compaction = true;
+		if (f.compactFault !== "truncate") return fail(f.compactFault);
+		if (rec.stream) { midFault = "truncate"; midWindow = 120000; } else return fail("reset");
 	} else if (f && f.kind === "overflow") {
 		// context limit = last accepted main request + 1 KB once `after` main requests passed: the next turn (one more 16 KB output) overflows
 		if (isMain) {

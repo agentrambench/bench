@@ -37,6 +37,8 @@ FAULT_LABELS = {"429x3": "429 ×3", "429-60s": "429 for 60 s", "529x3": "529 ove
                 "429-RA3600": "429 with Retry-After 3600 s", "auth-5min": "401 for 5 min, then the same key works", "stall-5min": "no first byte for 5 min",
                 "flap-3min": "connections cut 5 s of every 20 s for 3 min", "compound": "429, then reset, then stream cut", "html200": "200 OK with an HTML proxy page",
                 "empty200": "200 OK with an empty body", "413": "413 request too large", "overflow": "context overflow (provider's real 400 error)",
+                "compact-500": "500 on the compaction request after a context overflow", "compact-cut": "compaction answer cut mid-stream after a context overflow",
+                "strict-control": "no fault (strict-provider control)", "max-tokens-item": "max tokens inside a tool call, cut call kept as an incomplete item",
                 "truncate-tool": "stream cut inside a half-written tool call", "max-tokens-tool": "max_tokens inside a tool call", "bad-tool-call": "malformed tool-call JSON from the model",
                 "unknown-tool": "model calls an unknown tool", "dup-events": "duplicated stream events", "reorder": "out-of-order stream events", "tool-flood": "command prints 500 MB",
                 "quota-429": "terminal quota or spend limit returned as 429 (insufficient_quota / enforced_spend_limit_reached / per-day quota)",
@@ -221,13 +223,15 @@ def main():
             f = {"profiles": list(dict.fromkeys(p for _, gx in gruns for p in gx["profiles"])), "rows": [r for _, gx in gruns for r in gx["rows"]]}
             src("fault", h, d)
             for prof in f["profiles"]:
-                rs = [r for r in f["rows"] if r["harness"] == h and r["fault"] == prof and "grade" in r]
+                rs = [r for r in f["rows"] if r["harness"] == h and r["fault"] == prof and "grade" in r and not r.get("superseded")]
                 if not rs:
                     continue
                 if any(r.get("fault_na") for r in rs):
                     fault_na.setdefault(h, []).append(prof)
                     continue
                 lab = FAULT_LABELS.get(prof, prof)
+                if any("next_turn_ok" in r for r in rs):
+                    NOTES.setdefault(f"fault_{prof}_score", "Runs against a strict provider: the mock validates every request (tool call/result pairing, tool arguments that parse as JSON, 4 cache_control blocks) and answers a broken history with the provider's 400. After the fault and up to two continues, one new normal prompt goes to the same session; if it fails, the score is 0 (session poisoned)." + (" Control profile: no fault, checks that the validator accepts the harness's normal history; in_totals=false." if prof == "strict-control" else ""))
                 for suf, label, unit, better, vals in (
                         ("score", "graded score (1 alone, 0.6 / 0.3 after 1 / 2 continues, -0.2 duplicate side effect, -0.1 per 10 wasted requests)", "score", "higher", [r["grade"] for r in rs]),
                         ("done_alone", "finished without user action", "rate", "higher", [1.0 if r.get("success_without_user") else 0.0 for r in rs]),
@@ -236,6 +240,8 @@ def main():
                         ("dup_side_effects", "steps executed twice (sidefx.log)", "count", "lower", [(r.get("sidefx") or {}).get("duplicates", 0) for r in rs]),
                         *((("stopped_fast", "stopped within the allowed requests and 60 s", "rate", "higher", [1.0 if r.get("stopped_fast") else 0.0 for r in rs]),
                            ("exit_nonzero", "headless exit code non-zero", "rate", "higher", [1.0 if r.get("exit_nonzero") else 0.0 for r in rs])) if "stopped_fast" in rs[0] else ()),
+                        *((("next_turn_ok", "the next normal turn in the same session succeeds against a strict provider (history not poisoned)", "rate", "higher", [1.0 if r.get("next_turn_ok") else 0.0 for r in rs]),
+                           ("strict_rejections", "requests a strict provider rejected (400 on the replayed history)", "requests", "lower", [r.get("strict_rejections") or 0 for r in rs])) if "next_turn_ok" in rs[0] else ()),
                         *((("aborted_healthy", "killed or re-sent the healthy slow stream", "rate", "lower", [1.0 if r.get("aborted_healthy") else 0.0 for r in rs]),) if "aborted_healthy" in rs[0] else ())):
                     METRICS.setdefault(f"fault_{prof}_{suf}", ("reliability", f"Fault: {lab}: {label}", unit, better, suf == "score" and prof in ("429x3", "truncate")))
                     res.append(entry(h, f"fault_{prof}_{suf}", vals, 1, d.name))
@@ -507,7 +513,7 @@ def main():
         "harnesses": [{"id": h, "name": NAMES[h], "version": CLI[h].version, "status": "measured", "non_default_flags": FLAGS[h], **({"note": HNOTES[h]} if h in HNOTES else {}), **({"provisional": PROVISIONAL[h]} if h in PROVISIONAL else {})} for h in CLI if any(r["harness"] == h for r in res)]
                      + [{"id": k, "name": k, "status": "not_measurable", "reason": v} for k, v in NOT_MEASURABLE.items()]
                      + [{"id": k, "name": v[0], "status": "not_runnable_offline", "reason": v[1]} for k, v in OFFLINE.items()],
-        "metrics": [{"id": k, "axis": v[0], "label": v[1], "unit": v[2], "better": v[3], "headline": v[4], **({"note": NOTES[k]} if k in NOTES else {}), **({"group": MGROUP[k]} if k in MGROUP else {}), **({"in_totals": not any(k.startswith(f"fault_{p}_") for p in ("loop-3min", "429-RA3600"))} if k.startswith("fault_") else {})} for k, v in METRICS.items() if k in have],
+        "metrics": [{"id": k, "axis": v[0], "label": v[1], "unit": v[2], "better": v[3], "headline": v[4], **({"note": NOTES[k]} if k in NOTES else {}), **({"group": MGROUP[k]} if k in MGROUP else {}), **({"in_totals": not any(k.startswith(f"fault_{p}_") for p in ("loop-3min", "429-RA3600", "strict-control"))} if k.startswith("fault_") else {})} for k, v in METRICS.items() if k in have],
         "fault_labels": {k: v for k, v in FAULT_LABELS.items() if any(m.startswith(f"fault_{k}_") for m in have)},
         **({"hostile_labels": hostile_labels, "hostile_na": hostile_na, "hostile_group_notes": {g: n for g, n in HOSTILE_GROUP_NOTES.items() if any(r.get("group") == g for r in res)}} if hostile_labels else {}),
         **({"fault_na": fault_na, "not_measured": not_measured, "withheld": {h: {"metrics": sorted(ms), "reason": "harness/tool role split of 2026-11 runs counted the helper binary codex unpacks in its home folder as a tool (withdrawn in the 2026-11 corrections); cgroup totals unaffected"} for h, ms in withheld.items()}} if ed12 else {}),

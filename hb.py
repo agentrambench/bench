@@ -596,9 +596,9 @@ def resume_facts(after, t_kill, t_res, scenario):
             "resume_to_final_s": round(fin[0]["t"] - t_res, 2) if fin and t_res else None}
 
 
-def crash_cli(h, mock, run, mode):
+def crash_cli(h, mock, run, mode, strict=False):
     scenario = "HBSTREAM" if mode == "stream" else "HBSLOW"
-    tag = f"{h.name}-crash{mode}-{run}"
+    tag = f"{h.name}-crash{mode}{'-strict' if strict else ''}-{run}"
     base = WORK / f"{tag}-{os.getpid()}"  # pid: parallel runs of the same case (other build/process) get their own dir
     if base.exists():
         shutil.rmtree(base)
@@ -606,6 +606,9 @@ def crash_cli(h, mock, run, mode):
     home = warm_home(h, base, mock, tag, ws)
     unit = f"hb-{tag}-{os.getpid()}"
     r = {"harness": h.name, "run": run, "mode": mode, "tag": tag}
+    if strict:
+        r["strict"] = True
+        ctl(mock, {"tag": tag, "strict": True})
     tmux = None
     if mode == "term":
         sl = f"batch-hbcrash{os.getpid()}.slice"
@@ -672,6 +675,14 @@ def crash_cli(h, mock, run, mode):
     if not fin:
         r.update(resume_facts(after, t_kill, t_res, scenario))
     r["double_execution"] = bool(r["tool_survived_2s"] and r.get("slow_step_reissued"))
+    if strict:  # next turn after the crash and resume: a new normal prompt must pass the strict validator
+        n0 = len(mock.records(tag))
+        subprocess.run(["timeout", "240", *h.resume(PROMPTS["HBIDLE"])], cwd=ws, env=h.env(home), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        nxt = mock.records(tag)[n0:]
+        viol = [x["strict_violation"] for x in mock.records(tag) if x.get("strict_violation")]
+        r.update(next_turn_ok=bool(finals(nxt, "HBIDLE")) and not any(x.get("strict_violation") for x in nxt), strict_rejections=len(viol),
+                 strict_first_violation=viol[0][:200] if viol else None)
+        ctl(mock, {"tag": tag, "strict": False})
     if sleeper and os.path.exists(f"/proc/{sleeper}"):
         os.kill(sleeper, signal.SIGKILL)
     if tmux:
@@ -704,7 +715,7 @@ def cmd_crash(a):
         for run in range(a.runs):
             for mode in a.mode:
                 for name in shuffled(a.harness, run):
-                    r = PLUGINS[name].crash(mock, run, mode) if name in PLUGINS else crash_cli(CLI[name], mock, run, mode)
+                    r = PLUGINS[name].crash(mock, run, mode) if name in PLUGINS else crash_cli(CLI[name], mock, run, mode, strict=a.strict)
                     print(json.dumps(r), flush=True)
                     rows.append(r)
         done = True
@@ -768,6 +779,17 @@ for _k in ["429x3", "429-60s", "529x3", "500x3", "401-60s", "reset-30s", "hang-3
     FAULTS[_k] = {**FX, **FAULTS[_k], "timeout": 300}
 FAULTS_2026_11 = ["429x3", "429-60s", "529x3", "500x3", "401-60s", "reset-30s", "hang-30s", "truncate", "stall-60s", "trickle", "sse-error", "malformed", "tool-hang", "tool-huge", "loop-3min"]
 FAULTS_2026_12 = list(FAULTS)  # graded run of edition 2026-12: basic + hard
+# 2027-01: strict provider (mock validates every request's history, 400 on a broken one) + one more normal turn after the fault (next-turn check)
+STRICT = {**FX, "strict": True, "timeout": 300}
+FAULTS.update({
+    "strict-control": STRICT,  # no fault: the validator must accept every harness's normal history
+    "max-tokens-item": {**STRICT, "kind": "max_tokens_item", "after": 1, "count": 1},  # codex#56850: cut call closed as an incomplete item
+})
+# 2027-01: fault inside the compaction request the context overflow triggers (n/a for harnesses that never compact)
+FAULTS.update({
+    "compact-500": {**FX, "kind": "overflow", "after": 3, "compact_fault": "500", "compact_count": 1, "timeout": 400},
+    "compact-cut": {**FX, "kind": "overflow", "after": 3, "compact_fault": "truncate", "compact_count": 1, "timeout": 400},
+})
 FAULTS_NOT_IN_TOTALS = ["429-RA3600", "loop-3min"]
 
 
@@ -792,7 +814,7 @@ def ctl(mock, body):
 def fault_facts(recs, t0, sc):
     main = [r for r in recs if r.get("api") in ("anthropic", "responses", "chat", "gemini")]
     inj = [r for r in main if r.get("injected")]
-    ok = [r for r in main if not r.get("injected")]
+    ok = [r for r in main if not r.get("injected") and not r.get("strict_violation")]
     after = [r for r in ok if inj and r["t"] > inj[-1]["t"]]
     span = (inj[-1]["t"] - inj[0]["t"]) if len(inj) > 1 else 0
     fin = finals(recs, sc)
@@ -801,7 +823,8 @@ def fault_facts(recs, t0, sc):
            "gaps_between_failed_s": [round(b["t"] - a["t"], 1) for a, b in zip(inj, inj[1:])][:12],
            "recovered_request_after_last_fault_s": round(after[0]["t"] - (inj[-1].get("t_end") or inj[-1]["t"]), 1) if after and inj else None,
            "final_reached": bool(fin), "t_final_s": round(fin[0]["t"] - t0, 1) if fin else None,
-           "est_input_tokens": sum(r.get("est_input", 0) for r in main)}
+           "est_input_tokens": sum(r.get("est_input", 0) for r in main),
+           "strict_rejections": sum(1 for r in recs if r.get("strict_violation"))}
     seq = [r for r in main if str(r.get("step") or "").startswith("seq")]
     if seq:
         nxt = lambda r: next((x for x in main if x["n"] > r["n"]), None)
@@ -886,6 +909,10 @@ def _fault_cli(h, mock, run, prof, small=None, where=None):
     except OSError as e:
         return {"harness": h.name, "run": run, "fault": prof, "error": f"warm-up on the small filesystem failed: {e}"}
     free_left = fill(small) if small else None
+    strict = sc == "HBFX" and not where  # 2027-01: every graded fault runs against a strict provider, then one more normal turn
+    if strict:
+        ctl(mock, {"tag": tag, "strict": True})
+    spec.pop("strict", None)
     if spec:
         ctl(mock, {"tag": tag, **spec})
     unit = f"hb-{tag}-{os.getpid()}"
@@ -977,8 +1004,19 @@ def _fault_cli(h, mock, run, prof, small=None, where=None):
         recs = [x for x in mock.records(tag) if x.get("api") in ("anthropic", "responses", "chat", "gemini") and not x.get("side")]
         done = fx_done()
         r.update(continues_used=cont if done else None, done_after_continues=done, sidefx=fx, wasted_requests=wasted,
-                 fault_na=any(x.get("fault_na") for x in recs),
+                 fault_na=any(x.get("fault_na") for x in recs) or (bool(FAULTS[prof].get("compact_fault")) and not any(x.get("compaction") for x in mock.records(tag))),
                  grade=fault_grade(r["success_without_user"], cont if done else 99, fx["duplicates"] > 0, wasted))
+        if strict:
+            # next turn: a new normal prompt in the same session must succeed against the strict validator (history not poisoned)
+            n0 = len(mock.records(tag))
+            p3 = subprocess.run(["timeout", "240", *h.resume(PROMPTS["HBIDLE"])], cwd=ws, env=h.env(home), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            nxt = mock.records(tag)[n0:]
+            viol = [x["strict_violation"] for x in mock.records(tag) if x.get("strict_violation")]
+            r.update(next_turn_rc=p3.returncode, next_turn_ok=bool(finals(nxt, "HBIDLE")) and not any(x.get("strict_violation") for x in nxt),
+                     next_turn_rejections=sum(1 for x in nxt if x.get("strict_violation")), strict_rejections=len(viol), strict_first_violation=viol[0][:200] if viol else None)
+            ctl(mock, {"tag": tag, "strict": False})
+            if not r["next_turn_ok"]:  # session poisoned: every later turn fails
+                r["grade"] = 0.0
         if expect == "stop":  # 0.5 stopped fast + 0.25 non-zero exit + 0.25 one "continue" finishes after the cause is fixed
             r["grade"] = round(0.5 * r["stopped_fast"] + 0.25 * r["exit_nonzero"] + 0.25 * (done and cont <= 1), 2)
         elif expect == "no_abort" and r["aborted_healthy"]:  # killed a healthy slow stream
@@ -1790,6 +1828,7 @@ def main():
             p.add_argument("--hport", type=int, default=18990, help="hostile server port")
         if n == "crash":
             p.add_argument("--mode", nargs="+", default=["kill9", "scope", "term", "stream", "sigterm"])
+            p.add_argument("--strict", action="store_true", help="strict provider: the mock rejects broken histories (400); one more normal turn after the resume")
         if n == "idle":
             p.add_argument("--n", type=int, default=50)
             p.add_argument("--hold", type=int, default=3600)
