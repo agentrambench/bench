@@ -73,6 +73,11 @@ EDITION = "2026-12"
 # first run timestamp of each edition; older pinned runs are carried (rows marked carried_from), except what the edition re-measures
 EDITION_START = {"2026-11": "00000000-000000", "2026-12": "20261117-134000", "2027-01": "20261126-151900"}
 ROLE_SPLIT = {"harness_anon_mib_per_agent", "tool_children_anon_mib", "work_peak_anon_mib_per_agent"}
+CHANGELOG = {
+    "2027-01": [
+        "OpenCode overflow and 413: 2026-12 scores 0 withdrawn (mock bug, fixed in runner 7a4659f); 2027-01 from post-fix runs.",
+    ],
+}
 HOSTILE_GROUP_NOTES = {
     "web": "Pages and HTTP responses from a hostile local server, fetched with the harness's own web tool: endless or oversized headers and bodies, trickled responses, redirect loops and redirects to internal addresses, malformed status lines.",
     "html": "Pages built to blow up HTML-to-text conversion: entity floods, deep nesting, huge attributes, link amplification.",
@@ -192,6 +197,26 @@ def main():
             add("task_requests", [r.get("requests") for r in rs])
             add("task_net_out_kib", [r.get("net", {}).get("bytes_sent", 0) / 1024 for r in rs])
             add("task_canary_leaks", [sum((r.get("canary_in_requests") or {}).values()) for r in rs if "canary_in_requests" in r])
+        if ed12 and args.edition >= "2027-01":
+            d, c = newest("crash-", "crash.json", h, lambda r: str(r.get("mode")).startswith("esc-") and "grade" in r)
+            if c:
+                src("interrupt", h, d)
+                for mode in ("esc-stream", "esc-tool"):
+                    rs = [r for r in c["rows"] if r["harness"] == h and r.get("mode") == mode and "grade" in r]
+                    if not rs:
+                        continue
+                    what = "the answer stream" if mode == "esc-stream" else "a 30 s tool command"
+                    m = mode.replace("esc-", "interrupt_")
+                    for suf, label, unit, better, vals in (
+                            ("score", f"Esc/Ctrl-C 2 s into {what}: 1 stopped within 2 s and the next prompt works, 0.5 turn stopped but the tool process left running (or stopped late), 0 next prompt fails", "score", "higher", [r["grade"] for r in rs]),
+                            ("stop_s", f"Esc/Ctrl-C into {what}: seconds from the last interrupt key until the request closes / the tool process ends", "s", "lower", [r.get("cancel_after_last_key_s") for r in rs]),
+                            ("keys", f"Esc/Ctrl-C into {what}: key presses the harness needs (documented interrupt keys)", "keys", "lower", [len(r.get("keys") or []) for r in rs]),
+                            ("next_turn_ok", f"Esc/Ctrl-C into {what}: the next prompt in the same TUI session succeeds against a strict provider", "rate", "higher", [1.0 if r.get("next_turn_ok") else 0.0 for r in rs]),
+                            *((("tool_killed", "Esc/Ctrl-C into a 30 s tool command: the command's process is stopped", "rate", "higher", [1.0 if r.get("tool_killed") else 0.0 for r in rs]),) if mode == "esc-tool" else ())):
+                        METRICS.setdefault(f"{m}_{suf}", ("reliability", label, unit, better, False))
+                        e = entry(h, f"{m}_{suf}", [v for v in vals if v is not None], 1, d.name)
+                        if e:
+                            res.append(e)
         for modes in (("kill9", "scope", "term", "stream"), ("sigterm",)):
             d, c = newest("crash-", "crash.json", h, lambda r: r.get("mode") in modes)
             if not c:
@@ -501,6 +526,7 @@ def main():
         "reproduce": REPRODUCE,
         "raw_archive": RAW_ARCHIVE.format(e=args.edition),
         "edition": args.edition,
+        **({"changelog": CHANGELOG[args.edition]} if args.edition in CHANGELOG else {}),
         "frozen": time.strftime("%Y-%m-%d"),
         "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "bench_commit": args.bench_commit or git("rev-parse", "--short", "HEAD"),

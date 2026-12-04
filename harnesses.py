@@ -19,6 +19,7 @@ def base_env(home):
 
 
 class Harness:
+    interrupt_keys = ((0, "Escape"),)  # the TUI's documented interrupt keys, sent as-is (no escalation: Ctrl-C quits most TUIs)
     name = ""
     version = ""
 
@@ -103,6 +104,7 @@ class Codex(Harness):
 
 
 class OpenCode(Harness):
+    interrupt_keys = ((0, "Escape"), (1, "Escape"))  # asks to confirm: "esc again to interrupt/cancel"
     name = "opencode"
     version = "opencode 1.19.5"
 
@@ -159,6 +161,7 @@ CRUSH = str(ROOT / "harnesses/node_modules/@charmland/crush/bin/crush")  # the G
 
 
 class Crush(Harness):
+    interrupt_keys = ((0, "Escape"), (1, "Escape"))  # asks to confirm: "esc again to interrupt/cancel"
     name = "crush"
     version = "crush 0.101.0"
     model = f"hb/{CLAUDE_MODEL}"
@@ -195,6 +198,7 @@ class Crush(Harness):
 
 
 class Goose(Harness):
+    interrupt_keys = ((0, "C-c"),)  # goose CLI: Ctrl-C interrupts the running turn
     name = "goose"
     version = "goose 1.59.1"
 

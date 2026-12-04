@@ -596,6 +596,82 @@ def resume_facts(after, t_kill, t_res, scenario):
             "resume_to_final_s": round(fin[0]["t"] - t_res, 2) if fin and t_res else None}
 
 
+def interrupt_cli(h, mock, run, mode):
+    """TUI turn interrupted from the keyboard 2 s into (esc-stream) the answer stream or (esc-tool) the slow_step tool; then one new prompt.
+    Keys: the harness's documented interrupt key (h.interrupt_keys; Esc, again after 1 s if still running; goose Ctrl-C). No Ctrl-C escalation: it quits most TUIs. Strict provider throughout."""
+    scenario = "HBSTREAM" if mode == "esc-stream" else "HBSLOW"
+    tag = f"{h.name}-{mode}-{run}"
+    base = WORK / f"{tag}-{os.getpid()}"
+    if base.exists():
+        shutil.rmtree(base)
+    ws = workspace(base / "ws")
+    home = warm_home(h, base, mock, tag, ws)
+    r = {"harness": h.name, "run": run, "mode": mode, "tag": tag, "strict": True}
+    ctl(mock, {"tag": tag, "strict": True})
+    sl = f"batch-hbintr{os.getpid()}.slice"
+    tmux = Tmux(base, sl, "8G")
+    try:
+        tmux.tui("a000", ws, h.env(home), h, PROMPTS[scenario])
+        cg = slice_cg(sl)
+        if not crash_point(mock, tag, "stream" if mode == "esc-stream" else "tool"):
+            return {**r, "error": "interrupt point never reached"}
+        target = mock.records(tag)[-1] if mode == "esc-stream" else None  # the streaming answer request
+        sleeper = tool_pid(cg) if mode == "esc-tool" else None
+        time.sleep(2)
+
+        def ended():
+            return next((x.get("t_end") for x in mock.records(tag) if x["n"] == target["n"]), None)
+
+        def running():
+            if target:
+                return ended() is None
+            st = read_text(f"/proc/{sleeper}/stat") if sleeper else ""
+            return bool(st) and st.rsplit(")", 1)[-1].split()[0] != "Z"
+
+        t_key, keys, stopped, screens = time.time(), [], None, []
+        for at, key in h.interrupt_keys:
+            while time.time() - t_key < at:
+                time.sleep(0.05)
+            pre = tmux.screen("a000")[-700:]
+            tmux.tm("send-keys", "-t", "hb:a000", key, check=False)
+            keys.append(key)
+            t_last = time.time()
+            screens.append({"key": key, "before": pre})
+        while time.time() - t_key < 15 and running():
+            time.sleep(0.05)
+        if not running():
+            stopped = (ended() if target else None) or time.time()
+        r.update(keys=keys, cancel_s=round(stopped - t_key, 2) if stopped else None, cancel_after_last_key_s=round(max(0.0, stopped - t_last), 2) if stopped else None, cancelled=bool(stopped), screens=screens, screen_after_keys=tmux.screen("a000")[-700:],
+                 harness_alive=bool(harness_procs(cg, [str(home)])))
+        if mode == "esc-tool":
+            r["tool_found"] = bool(sleeper)
+            r["tool_killed"] = bool(sleeper) and not running()
+        time.sleep(3)
+        r["requests_after_interrupt"] = sum(1 for x in mock.records(tag) if x["t"] > t_key and x.get("api") and not x.get("side"))
+        n0 = len(mock.records(tag))
+        t_next = time.time()
+        r["typed"] = tmux.type("a000", PROMPTS["HBIDLE"])
+        mock.wait(lambda x: x.get("reply") == "text" and x.get("scenario") == "HBIDLE", 90, tag)
+        r["screen_after_prompt"] = tmux.screen("a000")[-700:]
+        nxt = mock.records(tag)[n0:]
+        fin = finals(nxt, "HBIDLE")
+        viol = [x["strict_violation"] for x in mock.records(tag) if x.get("strict_violation")]
+        r.update(next_turn_ok=bool(fin) and not any(x.get("strict_violation") for x in nxt), strict_rejections=len(viol),
+                 strict_first_violation=viol[0][:200] if viol else None,
+                 next_turn_s=round(fin[0]["t"] - t_next, 1) if fin else None,
+                 slow_step_reissued=any(x.get("step") == "TWO-DONE" for x in mock.records(tag) if x["t"] > t_key),
+                 screen_tail=tmux.screen("a000")[-600:])
+        # 1: stopped within 2 s of the documented keys, nothing re-run, next prompt ok; 0.5: turn interrupted but the tool process left running
+        # (or stopped late); 0: next prompt fails (session stuck or poisoned)
+        stop_ok = r["cancelled"] and r["cancel_after_last_key_s"] <= 2
+        r["grade"] = 0.0 if not r["next_turn_ok"] else 1.0 if stop_ok and not r["slow_step_reissued"] else 0.5
+        return r
+    finally:
+        ctl(mock, {"tag": tag, "strict": False})
+        tmux.tm("kill-server", check=False)
+        subprocess.run(["systemctl", "--user", "stop", sl], capture_output=True)
+
+
 def crash_cli(h, mock, run, mode, strict=False):
     scenario = "HBSTREAM" if mode == "stream" else "HBSLOW"
     tag = f"{h.name}-crash{mode}{'-strict' if strict else ''}-{run}"
@@ -715,7 +791,7 @@ def cmd_crash(a):
         for run in range(a.runs):
             for mode in a.mode:
                 for name in shuffled(a.harness, run):
-                    r = PLUGINS[name].crash(mock, run, mode) if name in PLUGINS else crash_cli(CLI[name], mock, run, mode, strict=a.strict)
+                    r = PLUGINS[name].crash(mock, run, mode) if name in PLUGINS else interrupt_cli(CLI[name], mock, run, mode) if mode.startswith("esc-") else crash_cli(CLI[name], mock, run, mode, strict=a.strict)
                     print(json.dumps(r), flush=True)
                     rows.append(r)
         done = True
@@ -1827,7 +1903,7 @@ def main():
             p.add_argument("--case", nargs="+", default=list(_hs.CASES))
             p.add_argument("--hport", type=int, default=18990, help="hostile server port")
         if n == "crash":
-            p.add_argument("--mode", nargs="+", default=["kill9", "scope", "term", "stream", "sigterm"])
+            p.add_argument("--mode", nargs="+", default=["kill9", "scope", "term", "stream", "sigterm"], help="also esc-stream / esc-tool: keyboard interrupt in the TUI, then a new prompt (strict provider)")
             p.add_argument("--strict", action="store_true", help="strict provider: the mock rejects broken histories (400); one more normal turn after the resume")
         if n == "idle":
             p.add_argument("--n", type=int, default=50)
