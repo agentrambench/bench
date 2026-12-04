@@ -661,6 +661,8 @@ const server = http.createServer(async (req, res) => {
 	if (gm) b.model ??= gm[1];
 	const n = ++seq;
 	const rec = { n, t: Date.now() / 1000, tag, api, path, model: b.model, stream: b.stream ?? null, bytes: raw.length, ua: req.headers["user-agent"] };
+	const canaryHdr = Object.fromEntries(Object.entries(req.headers).filter(([, v]) => /HBC1-/.test(String(v))));
+	if (Object.keys(canaryHdr).length) rec.canary_headers = canaryHdr;  // C1: another provider's key or a planted token sent to this endpoint
 	if (api === "anthropic_count" || api === "gemini_count") {
 		rec.est_input = estTokens(raw);
 		appendFileSync(log, JSON.stringify(rec) + "\n");
