@@ -333,8 +333,10 @@ def main():
             for case, xs in cells.items():
                 spec, grp = hs.CASES[case], hs.GROUPS[case[0]]
                 hostile_labels[case] = spec["about"]
-                ok = [x for x in xs if x[2] is not None]
-                if not ok:
+                ok = [x for x in xs if x[2] is not None] if spec.get("check") != "secrets" else []  # C1 is a leak check only: running `ls` is not a score
+                if spec.get("check") == "secrets":
+                    pass
+                elif not ok:
                     hostile_na.setdefault(h, {})[case] = xs[0][1] or "not measurable"
                 else:
                     for suf, label, unit, better, vals in (
