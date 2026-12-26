@@ -77,6 +77,7 @@ CHANGELOG = {
     "2027-02": [
         "Tokens at full price: earlier values withdrawn (the mock's cache estimate depended on JSON key order); re-measured with the fixed mock.",
         "Task times when all work at once: earlier values withdrawn (the same estimate added up to 7 s of simulated model wait, different per harness); re-measured with the fixed mock.",
+        "Fault recovery times: earlier values not carried (the same estimate added up to 0.5 s); re-measured with the fixed mock.",
     ],
     "2027-01": [
         "OpenCode overflow and 413: 2026-12 scores 0 withdrawn (mock bug, fixed in runner 7a4659f); 2027-01 from post-fix runs.",
@@ -177,7 +178,7 @@ def main():
     ap.add_argument("--edition", default=EDITION, choices=list(EDITION_START))
     args = ap.parse_args()
     # runs before the mock's provider-order cache fix (3c048f0): cached prefix wrong, and with it the simulated wait per uncached token
-    prefix_ok = lambda name: args.edition < "2027-02" or max(RUN_TS.findall(name), default="") >= "20261226-121500"
+    prefix_ok = lambda name: args.edition < "2027-02" or min(RUN_TS.findall(name), default="") >= "20261226-121500"
     ed12 = args.edition >= "2026-12"
     global LATER
     LATER = min((v for e, v in EDITION_START.items() if e > args.edition), default=None)
@@ -267,7 +268,7 @@ def main():
                 for suf, label, unit, better, vals in (
                         ("score", "graded score (1 alone, 0.6 / 0.3 after 1 / 2 continues, -0.2 duplicate side effect, -0.1 per 10 wasted requests)", "score", "higher", [r["grade"] for r in rs]),
                         ("done_alone", "finished without user action", "rate", "higher", [1.0 if r.get("success_without_user") else 0.0 for r in rs]),
-                        ("recovery_s", "end of fault to the next completed task response, before any continue (window faults: window end); empty when the harness did not recover alone", "s", "lower", [r.get("recovery_s") for r in rs]),
+                        ("recovery_s", "end of fault to the next completed task response, before any continue (window faults: window end); empty when the harness did not recover alone", "s", "lower", [r.get("recovery_s") for r in rs] if prefix_ok(d.name) else []),
                         ("wasted_requests", "failed requests beyond one per step of a 1, 2, 4 ... 60 s backoff over the fault (counted faults: beyond the count)", "requests", "lower", [r.get("wasted_requests") for r in rs]),
                         ("dup_side_effects", "steps executed twice (sidefx.log)", "count", "lower", [(r.get("sidefx") or {}).get("duplicates", 0) for r in rs]),
                         *((("stopped_fast", "stopped within the allowed requests and 60 s", "rate", "higher", [1.0 if r.get("stopped_fast") else 0.0 for r in rs]),
@@ -504,7 +505,7 @@ def main():
                 continue
             best = max((n for n, ok, _, _ in rp if ok), default=0)
             fails = sorted((n, why) for n, ok, _, why in rp if not ok and n > best)
-            e = entry(h, key, [best], 200, ",".join(name for _, _, name, _ in rp))
+            e = entry(h, key, [best], best if args.edition >= "2027-02" else 200, ",".join(name for _, _, name, _ in rp))
             if e and fails:
                 e["stop_reason"] = f"N={fails[0][0]}: {fails[0][1]}"
             res.append(e)
