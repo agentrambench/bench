@@ -115,6 +115,12 @@ function mutate(ev, api, kind) {
 	return [ev, null, false];
 }
 const prefixSeen = new Map();
+// providers cache tools → system → messages whatever the JSON key order; moving cache_control marks are not content
+function providerOrder(b) {
+	const j = (x) => JSON.stringify(x, (k, v) => (k === "cache_control" ? undefined : v));
+	return ["tools", "systemInstruction", "system", "instructions"].filter((k) => b[k] != null).map((k) => j(b[k])).join("")
+		+ [b.messages, b.input, b.contents].filter(Array.isArray).flat().map(j).join("");
+}
 function cachedPrefix(tag, raw) {
 	let set = prefixSeen.get(tag);
 	if (!set) prefixSeen.set(tag, (set = new Set()));
@@ -817,7 +823,7 @@ const server = http.createServer(async (req, res) => {
 		p = planFault(p, modelFault, api);
 	}
 	const out = p.kind === "tool" ? JSON.stringify(p.args) : p.kind === "custom" ? p.input : p.text;
-	const cached = Math.floor(cachedPrefix(tag, raw) / 4);
+	const cached = Math.floor(cachedPrefix(tag, providerOrder(b)) / 4);
 	const usage = { input: rec.est_input, cached, output: Math.max(1, estTokens(out)) };
 	rec.est_cached = cached;
 	usage.fault = midFault;

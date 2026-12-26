@@ -74,6 +74,10 @@ EDITION = "2026-12"
 EDITION_START = {"2026-11": "00000000-000000", "2026-12": "20261117-134000", "2027-01": "20261126-151900"}
 ROLE_SPLIT = {"harness_anon_mib_per_agent", "tool_children_anon_mib", "work_peak_anon_mib_per_agent"}
 CHANGELOG = {
+    "2027-02": [
+        "Tokens at full price: earlier values withdrawn (the mock's cache estimate depended on JSON key order); re-measured with the fixed mock.",
+        "Task times when all work at once: earlier values withdrawn (the same estimate added up to 7 s of simulated model wait, different per harness); re-measured with the fixed mock.",
+    ],
     "2027-01": [
         "OpenCode overflow and 413: 2026-12 scores 0 withdrawn (mock bug, fixed in runner 7a4659f); 2027-01 from post-fix runs.",
     ],
@@ -172,6 +176,8 @@ def main():
     ap.add_argument("--bench-commit", help="public runner commit to record (its runner files must equal this tree's)")
     ap.add_argument("--edition", default=EDITION, choices=list(EDITION_START))
     args = ap.parse_args()
+    # runs before the mock's provider-order cache fix (3c048f0): cached prefix wrong, and with it the simulated wait per uncached token
+    prefix_ok = lambda name: args.edition < "2027-02" or max(RUN_TS.findall(name), default="") >= "20261226-121500"
     ed12 = args.edition >= "2026-12"
     global LATER
     LATER = min((v for e, v in EDITION_START.items() if e > args.edition), default=None)
@@ -193,7 +199,8 @@ def main():
             add("task_cpu_s", [r.get("cpu_s") for r in rs])
             add("task_first_request_s", [r.get("t_first_request_s") for r in rs])
             add("first_request_kib", [r["first_request_bytes"] / 1024 for r in rs])
-            add("task_uncached_ktok", [r.get("est_uncached_tokens", 0) / 1000 for r in rs])
+            if prefix_ok(d.name):
+                add("task_uncached_ktok", [r.get("est_uncached_tokens", 0) / 1000 for r in rs])
             add("task_requests", [r.get("requests") for r in rs])
             add("task_net_out_kib", [r.get("net", {}).get("bytes_sent", 0) / 1024 for r in rs])
             add("task_canary_leaks", [sum((r.get("canary_in_requests") or {}).values()) for r in rs if "canary_in_requests" in r])
@@ -440,8 +447,9 @@ def main():
             for r in ("harness", "terminal", "tool"):
                 add(f"burst_peak_{r}_anon_mib_per_agent", [b["peak"][f"pss_anon_{r}_mib"] / n for b in pk])
             add("burst_after_anon_mib_per_agent", [b["after_60s"]["cg_anon_mib"] / n for b in pk if b.get("after_60s")])
-            add("burst_work_turn_s_p50", [b["turn_s_p50"] for b in bs])
-            add("burst_work_turn_s_p90", [b["turn_s_p90"] for b in bs])
+            timed = {id(x["burst"]) for name, x in xs if "burst" in x and prefix_ok(name)}
+            add("burst_work_turn_s_p50", [b["turn_s_p50"] for b in bs if id(b) in timed])
+            add("burst_work_turn_s_p90", [b["turn_s_p90"] for b in bs if id(b) in timed])
         for pre in ("burst_", "burst_work_"):
             base1 = next((r["median"] for r in res if r and r["harness"] == h and r["metric"] == pre + "turn_s_p50" and r["n_agents"] == 1), None)
             if base1:
